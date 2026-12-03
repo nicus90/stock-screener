@@ -3,7 +3,7 @@ import {HttpClient, HttpErrorResponse} from "@angular/common/http";
 import {BehaviorSubject, catchError, concatMap, filter, map, Observable, of, scan, Subscription, switchMap, take, takeWhile, tap, timeout, timer} from "rxjs";
 import {MicrosoftMoneyService} from "../api/microsoft-money.service";
 import {FactsContext, localDay} from "./claude-view";
-import {MixRequest, NO_AI_STATE, parseAiState, PortfolioAiState, StandsRequest} from "./portfolio-ai";
+import {NO_AI_STATE, parseAiState, PortfolioAiState, StandsRequest} from "./portfolio-ai";
 import {loadLog} from "./snapshot-log";
 import {POLL_MS} from "./reading.service";
 import {MARKET_WAIT_MS, MAX_FAILED_POLLS} from "./claude-view.service";
@@ -47,6 +47,24 @@ export class PortfolioAiService {
     });
   }
 
+  /**
+   * Looks again at what the server keeps, and resolves once it is known here. Before the page asks by itself: another
+   * window may have asked the same thing since this one last looked, and a question costs minutes and money.
+   */
+  refresh(): Observable<void> {
+    return this.look().pipe(
+      tap(state => {
+        if (state) {
+          this.state$.next(state);
+          if (state.asking) {
+            this.followOn();
+          }
+        }
+      }),
+      map(() => undefined),
+    );
+  }
+
   /** What the page knows beside a stock, for its figures: the daily log, the day, the state of the market. */
   context(): Observable<FactsContext> {
     const known = (): FactsContext => ({log: loadLog(), today: localDay(new Date())});
@@ -87,11 +105,6 @@ export class PortfolioAiService {
   }
 
   private readonly builders = new Map<string, () => Observable<StandsRequest | undefined>>();
-
-  /** The ticked stocks together, against the portfolio. */
-  askMix(asked: MixRequest): Observable<AiStep> {
-    return this.post(`${ROUTE}/mix`, asked);
-  }
 
   private post(url: string, body: unknown): Observable<AiStep> {
     return this.http.post<unknown>(url, body).pipe(

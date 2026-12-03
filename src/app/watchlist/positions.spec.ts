@@ -1,5 +1,5 @@
 import {
-  afterSale, emptyPortfolio, parsePortfolio, Portfolio, positionProblem, purchaseProblem, saleProblem, viewOf, withoutPosition,
+  afterSale, emptyPortfolio, parsePortfolio, Portfolio, positionProblem, purchaseProblem, saleProblem, viewOf, weekBuysHeld, weekBuysOn, withoutPosition,
   withPosition, withPurchase,
 } from "./positions";
 
@@ -62,7 +62,44 @@ describe('withPosition / withoutPosition', () => {
   });
 });
 
+describe('weekBuysOn', () => {
+  it('takes the buys of the past seven days, and one the server dated a day ahead of this browser', () => {
+    const buys = [
+      {symbol: 'AAA', dollars: 100, day: '2026-11-14'}, {symbol: 'BBB', dollars: 100, day: '2026-11-15'}, {symbol: 'CCC', dollars: 100, day: '2026-11-21'},
+      {symbol: 'DDD', dollars: 100, day: '2026-11-22'}, {symbol: 'EEE', dollars: 100, day: '2026-11-23'},
+    ];
+    expect(weekBuysOn(buys, TODAY).map(b => b.symbol)).toEqual(['BBB', 'CCC', 'DDD']);
+    expect(weekBuysOn(undefined, TODAY)).toEqual([]);
+  });
+});
+
+// An audit, 2026-12-01: a stock bought and sold again within the week stayed "this week's buy".
+describe('weekBuysHeld', () => {
+  const held = (shares: number): Portfolio => ({
+    ...emptyPortfolio(), positions: shares > 0 ? {AAA: {symbol: 'AAA', shares, price: 100}} : {},
+    weekBuys: [{symbol: 'AAA', dollars: 400, day: '2026-11-17'}, {symbol: 'AAA', dollars: 600, day: '2026-11-19'}],
+  });
+
+  it('keeps the week\'s buys of a stock within what is still held of it, the newest purchase last to go', () => {
+    const all = held(10);
+    expect(weekBuysHeld(all)).withContext('all of it still held: untouched, the same object').toBe(all);
+    expect(weekBuysHeld(held(7)).weekBuys).toEqual([{symbol: 'AAA', dollars: 100, day: '2026-11-17'}, {symbol: 'AAA', dollars: 600, day: '2026-11-19'}]);
+    expect(weekBuysHeld(held(4)).weekBuys).toEqual([{symbol: 'AAA', dollars: 400, day: '2026-11-19'}]);
+    expect('weekBuys' in weekBuysHeld(held(0))).withContext('all sold again').toBeFalse();
+    expect(weekBuysHeld(emptyPortfolio())).toEqual(emptyPortfolio());
+  });
+});
+
 describe('viewOf', () => {
+  // The market's prices are a day's closes: on the day of a purchase the last close is yesterday's, and the figure
+  // would be the market's whole day beside a stock bought minutes ago.
+  it('says nothing of the market on the day of the purchase, and compares from the next day', () => {
+    const today = viewOf({...NVDA, day: TODAY}, {price: 101, portfolioValue: 10_000, today: TODAY, indexThen: 750, indexNow: 690});
+    expect([today.daysHeld, today.indexPercent]).toEqual([0, undefined]);
+    const next = viewOf({...NVDA, day: '2026-11-20'}, {price: 101, portfolioValue: 10_000, today: TODAY, indexThen: 750, indexNow: 690});
+    expect(next.indexPercent).toBeCloseTo(-8, 6);
+  });
+
   it('works out cost, value, result, weight and time held for a priced position', () => {
     // 10 shares bought at 100 on Nov 1; now 80; a 10,000 portfolio; the S&P went from 750 to 690.
     const view = viewOf(NVDA, {price: 80, portfolioValue: 10_000, today: TODAY, indexThen: 750, indexNow: 690});
@@ -163,6 +200,36 @@ describe('parsePortfolio (reading an exported or stored file)', () => {
     expect(parsePortfolio(JSON.stringify({...good, takeProfitPercent: null}))).toEqual(good as Portfolio);
     expect(parsePortfolio(JSON.stringify({...good, takeProfitPercent: 0}))).toEqual(good as Portfolio);
     expect(parsePortfolio(JSON.stringify(good))!.takeProfitPercent).toBeUndefined();
+  });
+
+  // The Buy plan's two settings, kept per portfolio. The owner's real book goes through this check: a value that is
+  // odd is dropped, never a reason to refuse the book, and a file written before them loads as it did.
+  it('reads the loss budget of the Buy plan and the other portfolios it counts, and drops odd values without refusing the file', () => {
+    expect(parsePortfolio(JSON.stringify({...good, planBudgetPercent: 4, countWith: ['p2', 'p3']})))
+      .toEqual({...good, planBudgetPercent: 4, countWith: ['p2', 'p3']} as Portfolio);
+    expect(parsePortfolio(JSON.stringify(good))).toEqual(good as Portfolio);
+    [0, -2, 51, 'four', null].forEach(planBudgetPercent =>
+      expect(parsePortfolio(JSON.stringify({...good, planBudgetPercent}))).withContext(String(planBudgetPercent)).toEqual(good as Portfolio));
+    expect(parsePortfolio(JSON.stringify({...good, countWith: 'p2'}))).toEqual(good as Portfolio);
+    expect(parsePortfolio(JSON.stringify({...good, countWith: []}))).toEqual(good as Portfolio);
+    expect(parsePortfolio(JSON.stringify({...good, countWith: ['p2', 7, '', 'p2', 'p3']}))!.countWith).toEqual(['p2', 'p3']);
+  });
+
+  // "Whole shares only" was a setting of "This week's buy" until the owner found it not needed there (2026-11-29). A
+  // file saved with it is read without it, never refused.
+  // What was bought from "This week's buy" in the past days, so that the box does not propose it again.
+  it('reads the week\'s buys, and drops any odd one without refusing the file', () => {
+    const weekBuys = [{symbol: 'ABCD', dollars: 250, day: '2026-11-29'}, {symbol: 'EFGH', dollars: 262.5, day: '2026-11-28'}];
+    expect(parsePortfolio(JSON.stringify({...good, weekBuys}))).toEqual({...good, weekBuys} as Portfolio);
+    const odd = [...weekBuys, {symbol: '', dollars: 1, day: '2026-11-29'}, {symbol: 'X', dollars: -1, day: '2026-11-29'},
+      {symbol: 'Y', dollars: 5, day: 'soon'}, 'Z', null];
+    expect(parsePortfolio(JSON.stringify({...good, weekBuys: odd}))).toEqual({...good, weekBuys} as Portfolio);
+    expect(parsePortfolio(JSON.stringify({...good, weekBuys: 'no'}))).toEqual(good as Portfolio);
+  });
+
+  it('drops "whole shares only", once a setting, without refusing the file', () => {
+    [true, false, 'yes', 1, null].forEach(wholeShares =>
+      expect(parsePortfolio(JSON.stringify({...good, wholeShares}))).withContext(String(wholeShares)).toEqual(good as Portfolio));
   });
 
   it('rejects a level for taking a profit that is not a number above 0', () => {

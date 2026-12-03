@@ -51,7 +51,7 @@ export const TIED_NOTE = 'Stocks with the same letter moved closely together ove
   'In a sell-off, stocks of different groups can still fall together. ' +
   'A fact about the past, not a tested reason to pick: whether spreading a purchase over groups lowers the risk was not tested.';
 /** What the heading of the column says where the pointer rests on it. */
-export const GROUP_HELP = 'Stocks with the same letter moved closely together over the past year. ' +
+export const GROUP_HELP = 'Stocks with the same letter moved closely together over the past year, on average: not every two of them as closely. ' +
   'A dash: it moved closely with none of the others. A fact about the past, not a tested reason to pick.';
 
 /**
@@ -227,26 +227,6 @@ export function groupTip(symbol: string, tied: TiedGroups): string {
   }
   return tied.unknown.includes(symbol) ? 'Too little price history to compare it with the others.'
     : 'Over the past year it moved closely with none of the others.';
-}
-
-/**
- * What the stocks a reader ticked have to do with one another, once two or more are ticked: which of them are in
- * one group ("ARM and TSM are both in group A: over the past year they moved closely together."), or that none of
- * them moved closely with another. Empty for fewer than two, and when no stock on the page is in a group. A fact
- * about the past year: it says nothing of which to pick.
- */
-export function tickedTogether(ticked: string[], tied: TiedGroups): string {
-  if (ticked.length < 2 || tied.groups.length === 0) {
-    return '';
-  }
-  const shared = tied.groups.map(group => ({group, symbols: group.symbols.filter(symbol => ticked.includes(symbol))}))
-    .filter(it => it.symbols.length > 1);
-  if (shared.length === 0) {
-    return `None of the ${ticked.length} you ticked moved closely with another of them over the past year.`;
-  }
-  const said = shared.map(({group, symbols}) =>
-    `${listed(symbols)} are ${symbols.length === 2 ? 'both' : 'all'} in group ${group.letter}`);
-  return `${said.join('; ')}: over the past year they moved closely together.`;
 }
 
 /** "3 stocks, all Technology", under a group's stocks in the list of groups. */

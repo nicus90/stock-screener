@@ -1,4 +1,4 @@
-import {asks, Candidate, coverageOf, Holding, holdingPlans, Limit, planSteps, PlanInput, PlanStep, saidInRows, toDoVerbs} from "./plan";
+import {asks, Candidate, coverageOf, Holding, holdingPlans, Limit, planSteps, PlanInput, PlanStep, saidInRows, StepKind, toDoKinds, toDoVerbs} from "./plan";
 import {PositionRow} from "./portfolio-view";
 import {viewOf} from "./positions";
 import {riskOf, TestedCases} from "./sizing";
@@ -137,9 +137,9 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
     expect(list[0].why).toBe(
       'You have not entered a limit, so the plan starts from 10% of this portfolio. With that, up to 24% of your money fits in ' +
       'one stock whose price swings a lot. In tests, three stocks held together had a milder bad half-year than one alone ' +
-      '(1 in 10 lost 22% or more, against 33%). To change it, enter your own number in the "Your plan today" box, under ' +
+      '(1 in 10 lost 22% or more, against 33%). To change it, enter your own number in the bar at the top of the Portfolio view, under ' +
       '"Most I can lose on one stock".');
-    expect(step(list, 'buy').items).withContext('the stocks and their sizes are in "Could add"').toEqual([]);
+    expect(step(list, 'buy').items).withContext('the stocks and their sizes are in "This week\'s buy"').toEqual([]);
   });
 
   it('says nothing about the limit once it is the user\'s own', () => {
@@ -154,7 +154,7 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
     expect(list[0].why).toBe(
       'The plan works out every amount from what this portfolio is worth, and the app cannot tell that yet: it holds no cash and no priced stocks.');
     expect(step(list, 'buy').items).toEqual([]);
-    expect(step(list, 'buy').text).toBe('2 stocks could be added: see "Could add".');
+    expect(step(list, 'buy').text).toBe('2 stocks could be added: see "This week\'s buy".');
   });
 
   it('puts a missing price before everything else: the rest of the plan depends on it', () => {
@@ -284,11 +284,15 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
       'see that it was when you bought it, so the tests say nothing about it.');
   });
 
+  // Both boxes that size a purchase are named, "Could add" first: its sizes stay the plan's until pre-registered #13
+  // decides between the two (blind review 62 found the line naming only one, beside a Buy plan with other amounts).
+  // Since 2026-11-29 the other box is "This week's buy", which picks among them (a review: the line counted the stocks
+  // that could be added and named a box that no longer answered which).
   it('says how many stocks could be added and where their sizes are: the line itself lists none', () => {
     const list = steps({candidates: [candidate('MU'), candidate('COHR'), candidate('KO', {cases: CALM})]});
     expect(kinds(list)).toEqual(['buy', 'spread']);
     expect(list[0].verb).toBe('BUY');
-    expect(list[0].text).toBe('3 stocks could be added: see "Could add" for the size of each.');
+    expect(list[0].text).toBe('3 stocks could be added: "This week\'s buy" picks among them and sizes each.');
     expect(list[0].items).toEqual([]);
     expect(list[0].inRows).toEqual([]);
     expect(list[0].why).toBe(
@@ -304,7 +308,7 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
 
   it('says "1 stock" and "its size" for a single stock to buy', () => {
     const list = steps({candidates: [candidate('MU')]});
-    expect(list[0].text).toBe('1 stock could be added: see "Could add" for its size.');
+    expect(list[0].text).toBe('1 stock could be added: "This week\'s buy" sizes it.');
     expect(list[0].why).toContain('This is a stock marked DIP BUY on the Watchlist: the price dropped while the business keeps growing.');
   });
 
@@ -325,11 +329,11 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
   // the holding. Until the prices load the plan names what could be bought, and no size.
   it('names no size to buy while a holding has no price: the sizes wait for the prices', () => {
     const list = steps({holdings: [holding('GEV', {noPrice: true}), holding('AMD', {verdict: 'DIP BUY'})], candidates: [candidate('MU')]});
-    expect(step(list, 'buy').text).toBe('1 stock could be added: see "Could add". Its size waits for the prices.');
+    expect(step(list, 'buy').text).toBe('1 stock could be added: see "This week\'s buy". Its size waits for the prices.');
     expect(list[0].why).toContain('Until then it names no size to buy: each is a share of what the portfolio is worth.');
     expect(step(list, 'buy').inRows).withContext('no "add" in the rows of what you own').toEqual([]);
     const two = steps({holdings: [holding('GEV', {noPrice: true})], candidates: [candidate('MU'), candidate('KO', {cases: CALM})]});
-    expect(step(two, 'buy').text).toBe('2 stocks could be added: see "Could add". Their sizes wait for the prices.');
+    expect(step(two, 'buy').text).toBe('2 stocks could be added: see "This week\'s buy". Their sizes wait for the prices.');
     expect(steps({holdings: [holding('GEV', {noPrice: true}), holding('AMD', {verdict: 'DIP BUY'})]}).map(it => it.kind))
       .withContext('nothing to buy but more of a stock you own: no line, until the prices load').not.toContain('buy');
   });
@@ -337,7 +341,7 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
   it('asks to look at what to buy, and says in the row of a stock that is owned what could be added to it', () => {
     const list = steps({fear: {vix: 35.9, high: true}, holdings: [holding('AMD', {verdict: 'DIP BUY'})], candidates: [candidate('MU')]});
     expect(kinds(list)).toEqual(['timing', 'buy', 'spread', 'hold']);
-    expect(step(list, 'buy').text).toBe('1 stock could be added: see "Could add" for its size.');
+    expect(step(list, 'buy').text).toBe('1 stock could be added: "This week\'s buy" sizes it.');
     expect(step(list, 'buy').inRows).toEqual([{symbol: 'AMD', label: 'add 1.4% ($1,439)'}]);
     expect(toDoVerbs(list)).toEqual(['BUY']);
   });
@@ -345,9 +349,9 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
   it('leaves the size out while the portfolio is worth nothing (the first step asks for the cash)', () => {
     const list = steps({limit: undefined, candidates: [candidate('COHR'), candidate('MU')]});
     expect(kinds(list)).toEqual(['setup', 'buy', 'spread']);
-    expect(step(list, 'buy').text).toBe('2 stocks could be added: see "Could add".');
+    expect(step(list, 'buy').text).toBe('2 stocks could be added: see "This week\'s buy".');
     expect(step(list, 'buy').why).toContain('How such stocks did in the tests is under THE PLAN. Enter your cash to see the size of each.');
-    expect(steps({limit: undefined, candidates: [candidate('MU')]})[1].text).toBe('1 stock could be added: see "Could add".');
+    expect(steps({limit: undefined, candidates: [candidate('MU')]})[1].text).toBe('1 stock could be added: see "This week\'s buy".');
   });
 
   it('says how many beside what to buy, while the plan covers fewer than three of the stocks in the portfolio', () => {
@@ -355,7 +359,7 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
     expect(kinds(list)).toEqual(['buy', 'spread', 'hold']);
     expect(step(list, 'spread').verb).toBe('HOW MANY');
     expect(step(list, 'spread').items).toEqual([]);
-    expect(step(list, 'spread').text).toBe('Three or more rather than one. In tests, a bad half-year then hurt less.');
+    expect(step(list, 'spread').text).toBe('Own three or more stocks, not one: in tests, a bad half-year hurt less.');
     const found = 'In tests, three stocks held together had a milder bad half-year than one alone (1 in 10 lost 22% or more, against 33%). ';
     expect(step(list, 'spread').why).toBe(found +
       'The plan covers 1 of your stocks today: with fewer than three, one stock decides most of the result. ' +
@@ -416,7 +420,7 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
   it('does not offer to add to a holding while the portfolio\'s worth is unknown: how much fits is not known', () => {
     const list = steps({limit: undefined, holdings: [holding('AMD', {verdict: 'DIP BUY'})], candidates: [candidate('MU')]});
     expect(step(list, 'buy').inRows).toEqual([]);
-    expect(step(list, 'buy').text).toBe('1 stock could be added: see "Could add".');
+    expect(step(list, 'buy').text).toBe('1 stock could be added: see "This week\'s buy".');
   });
 
   // A review of "How the plan was tested": opened, each step showed a set-up sentence ("The tests followed each stock
@@ -571,11 +575,11 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
     // it takes more, because it also makes the portfolio larger: the reason gives that amount as well.
     it('explains itself: where the share is set, what each way of closing the gap takes, and that no test is behind it', () => {
       expect(step(steps({reserve: short}), 'reserve').why).toBe(
-        'You set the share of this portfolio to keep outside stocks in the "Your plan today" box, under "Keep outside stocks": 20%, ' +
+        'You set the share of this portfolio to keep outside stocks in the bar at the top of the Portfolio view, under "Keep outside stocks": 20%, ' +
         'which is $20,000 today. Your cash is $9,900, so it is $10,100 short. Money outside stocks cannot fall with them. ' +
         'Moving $10,100 from stocks into cash would close the gap; so would $12,625 of new cash, which is more because new cash also ' +
         'makes the portfolio larger. The plan does not say which stock to sell, or that you should. ' +
-        'The split in "Could add" leaves that money out. The line shows once the cash is more than a tenth short, because the amount ' +
+        '"This week\'s buy" leaves that money out. The line shows once the cash is more than a tenth short, because the amount ' +
         'moves with prices every day. No test is behind it: the share is your own number, like your limit.');
     });
 
@@ -585,6 +589,17 @@ describe('planSteps: a verb, one plain sentence and the stocks with their amount
       expect(big.text.length).toBeLessThanOrEqual(80);
       expect(big.verb.length).toBeLessThanOrEqual(10);
     });
+  });
+});
+
+// The owner, 2026-11-30: "tabs with green/red/neutral dot to signify action".
+describe('toDoKinds (what a portfolio\'s tab says with its dots)', () => {
+  const step = (kind: StepKind, verb: string) => ({kind, verb, text: '', why: '', items: []}) as unknown as PlanStep;
+
+  it('names each kind of step that asks once, in the plan\'s order, and none for a plan that asks nothing', () => {
+    expect(toDoKinds([step('setup', 'YOUR LIMIT'), step('trim', 'SELL SOME'), step('trim', 'SELL SOME'), step('hold', 'KEEP'), step('buy', 'BUY')]))
+      .toEqual(['setup', 'trim', 'buy']);
+    expect(toDoKinds([step('hold', 'KEEP'), step('outside', 'NO OPINION')])).toEqual([]);
   });
 });
 

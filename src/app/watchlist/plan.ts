@@ -1,9 +1,10 @@
 import {PositionRow} from "./portfolio-view";
-import {CASH_LABEL, KEEP_OUT_LABEL, KEEP_OUT_SLACK, LIMIT_LABEL, PLAN_BOX, shareThatFits, TAKE_PROFIT_LABEL, TestedCases} from "./sizing";
+import {CASH_LABEL, KEEP_OUT_LABEL, KEEP_OUT_SLACK, LIMIT_LABEL, SETTINGS_PLACE, shareThatFits, TAKE_PROFIT_LABEL, TestedCases} from "./sizing";
 import {EVIDENCE, Figures, numberWord, takeProfitOffer, textsFor} from "./evidence";
 import {money, orderPriceText, shareText, signedPercent as pct} from "./format";
-import {Addition, additions, addLabel, COULD_ADD} from "./recommendations";
+import {Addition, additions, addLabel} from "./recommendations";
 import {marketFear} from "./signal";
+import {MOVE_TITLE} from "./buy-move/move-view";
 
 /**
  * "Your plan today": the tested plan applied to one portfolio as a short list of steps, in everyday words.
@@ -186,7 +187,7 @@ export function planSteps(input: PlanInput, f: Figures = EVIDENCE): PlanStep[] {
       text: `Set "${LIMIT_LABEL}": until then the plan assumes ${money(limit.dollars)}.`,
       why: `You have not entered a limit, so the plan starts from ${limit.percent}% of this portfolio. With that, up to ` +
         `${shareThatFits(limit.percent, f.cases.volatile.bad)}% of your money fits in one stock whose price swings a lot. ` +
-        `In tests, ${severalBrief}. To change it, enter your own number in the "${PLAN_BOX}" box, under "${LIMIT_LABEL}".`,
+        `In tests, ${severalBrief}. To change it, enter your own number in ${SETTINGS_PLACE}, under "${LIMIT_LABEL}".`,
     });
   }
 
@@ -247,7 +248,7 @@ export function planSteps(input: PlanInput, f: Figures = EVIDENCE): PlanStep[] {
   const atLevel = profit?.seen ? followed.filter(reached) : [];
   // Where the level was set and which stocks it counts for. Each of the two reasons begins with what its own test
   // found (with "more" closed, a reason shows its first sentence), and says this after it.
-  const asSet = `the level you set in the "${PLAN_BOX}" box, under "${TAKE_PROFIT_LABEL}". ` +
+  const asSet = `the level you set in ${SETTINGS_PLACE}, under "${TAKE_PROFIT_LABEL}". ` +
     'It counts for a stock you bought as a DIP BUY, in its first 6 months.';
   // Why the plan keeps is said once, under THE PLAN. Here only that it does.
   const stillKeep = ' The plan still says KEEP: the level is your own, and so is the decision.';
@@ -279,12 +280,12 @@ export function planSteps(input: PlanInput, f: Figures = EVIDENCE): PlanStep[] {
     steps.push({
       kind: 'reserve', verb: 'HOLD BACK', items: [],
       text: `You set ${set} to keep outside stocks; ${cash}: ${money(short)} short.`,
-      why: `You set the share of this portfolio to keep outside stocks in the "${PLAN_BOX}" box, under "${KEEP_OUT_LABEL}": ` +
+      why: `You set the share of this portfolio to keep outside stocks in ${SETTINGS_PLACE}, under "${KEEP_OUT_LABEL}": ` +
         `${set}, which is ${money(reserve.dollars)} today. Your cash is ${money(reserve.cash)}, so it is ${money(short)} short. ` +
         'Money outside stocks cannot fall with them. ' +
         `Moving ${money(short)} from stocks into cash would close the gap; so would ${money(newCash)} of new cash, which is more ` +
         'because new cash also makes the portfolio larger. The plan does not say which stock to sell, or that you should. ' +
-        `The split in "${COULD_ADD}" leaves that money out. The line shows once the cash is more than a tenth short, because the ` +
+        `"${MOVE_TITLE}" leaves that money out. The line shows once the cash is more than a tenth short, because the ` +
         'amount moves with prices every day. No test is behind it: the share is your own number, like your limit.' +
         (reserve.atLeast ? ' One of your stocks has no price, so this portfolio is worth more than could be counted: ' +
           'these amounts are the least they can be.' : ''),
@@ -330,9 +331,14 @@ export function planSteps(input: PlanInput, f: Figures = EVIDENCE): PlanStep[] {
       kind: 'buy', verb: 'BUY', items: [],
       inRows: more.map(it => ({symbol: it.symbol, label: addLabel(it)})),
       text: fresh > 0
-        ? `${stocks(fresh)} could be added: see "${COULD_ADD}"` + (!limit ? '.'
-          : unpriced.length > 0 ? `. ${fresh === 1 ? 'Its size waits' : 'Their sizes wait'} for the prices.`
-            : ` for ${fresh === 1 ? 'its size' : 'the size of each'}.`)
+        ? `${stocks(fresh)} could be added: ` + (!limit ? `see "${MOVE_TITLE}".`
+          : unpriced.length > 0 ? `see "${MOVE_TITLE}". ${fresh === 1 ? 'Its size waits' : 'Their sizes wait'} for the prices.`
+            // "This week's buy", first on the view, picks among them and splits the cash; "Could add" is named first,
+            // its sizes being the plan's until pre-registered #13 decides between the two (blind review 62 found only
+            // one named). Within the 80 characters of a line, each box with a verb (the owner, 2026-11-29, found
+            // "sizes in X, your cash split in Y" hard to read).
+            // (Until 2026-11-29 a box "Could add" sized each alone; it is folded into "This week's buy".)
+            : fresh === 1 ? `"${MOVE_TITLE}" sizes it.` : `"${MOVE_TITLE}" picks among them and sizes each.`)
         : `You could add to ${stocks(more.length)} you own: see "add" in ${more.length === 1 ? 'its row' : 'their rows'}.`,
       why: tested + (!limit ? 'Enter your cash to see the size of each.'
         : 'The size of each is a share of this portfolio, worked out so that a bad half-year would cost about the same for every ' +
@@ -345,7 +351,7 @@ export function planSteps(input: PlanInput, f: Figures = EVIDENCE): PlanStep[] {
     if (count < f.several.count) {
       steps.push({
         kind: 'spread', verb: 'HOW MANY', items: [],
-        text: `${several[0].toUpperCase()}${several.slice(1)} or more rather than one. In tests, a bad half-year then hurt less.`,
+        text: `Own ${several} or more stocks, not one: in tests, a bad half-year hurt less.`,
         why: `In tests, ${severalBrief}. ` +
           (count === 0 ? 'You hold no stock the plan covers yet' : `The plan covers ${count} of your stocks today`) +
           `: with fewer than ${several}, one stock decides most of the result. The whole test is under THE PLAN, above.`,
@@ -436,6 +442,11 @@ export function asks(step: { kind: StepKind, waits?: boolean }): boolean {
  */
 export function toDoVerbs(steps: PlanStep[]): string[] {
   return steps.filter(asks).map(step => step.verb);
+}
+
+/** The kinds of those steps, once each: what a portfolio's tab says with a dot (red to sell, green to buy, amber to decide). */
+export function toDoKinds(steps: PlanStep[]): StepKind[] {
+  return [...new Set(steps.filter(asks).map(step => step.kind))];
 }
 
 /** The steps that only say where a stock you own stands. Neither asks for anything, and each names holdings alone. */

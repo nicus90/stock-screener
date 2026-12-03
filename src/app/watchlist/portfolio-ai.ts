@@ -1,8 +1,8 @@
 import {Stock} from "../api/microsoft-money.service";
 import {FactsContext, factsFor, ViewFacts} from "./claude-view";
-import {LINKED_CORRELATION, pairCorrelation} from "./concentration";
 import {groupBySymbol, TiedGroups} from "./tied-groups";
 import {Fact} from "./recommendations";
+import type {HoldingPlan} from "./plan";
 
 /**
  * The Portfolio view's own AI (the owner, 2026-11-26: "for the portfolio part - AI needs to know the portfolio it is
@@ -28,6 +28,31 @@ export type AiSource = { title: string, url: string };
 export type Stands = { leans: string, lacks: string, why: string };
 /** One stock to add, against this portfolio. */
 export type RowAi = { word: AiWord, short: string, why: string };
+/**
+ * The AI's word on a stock already held (the owner, 2026-11-29: the portfolio section "needs to be AI native"):
+ * none of them a word of the tested plan (KEEP, NO OPINION), none an amount.
+ */
+export type HeldWord = 'FINE' | 'WATCH' | 'RETHINK';
+export const HELD_WORDS: readonly HeldWord[] = ['FINE', 'WATCH', 'RETHINK'];
+/**
+ * What the page's tested plan says of a stock held, as the AI is told it: the plan's own words, never an amount.
+ * The AI's word can then speak to the step (the owner, 2026-11-29: "for things that are over the limit but not the
+ * right time to sell, we should probably not recomend the sell").
+ */
+export type PlanSent = 'SELL SOME' | 'YOUR CALL' | 'KEEP' | 'NO OPINION';
+export const PLANS_SENT: readonly PlanSent[] = ['SELL SOME', 'YOUR CALL', 'KEEP', 'NO OPINION'];
+/**
+ * What the AI says of a step that asks for something: of SELL SOME, to sell now or to wait until a day it names; of
+ * YOUR CALL, to keep or to sell. Its suggestion beside the plan's step: the step itself stays the plan's.
+ */
+export function planSent(plan: Pick<HoldingPlan, 'kind'> | undefined): PlanSent | undefined {
+  return plan?.kind === 'trim' ? 'SELL SOME' : plan?.kind === 'review' ? 'YOUR CALL' : plan?.kind === 'hold' ? 'KEEP'
+    : plan?.kind === 'outside' ? 'NO OPINION' : undefined;
+}
+export type HeldAct = 'SELL NOW' | 'WAIT' | 'KEEP' | 'SELL';
+export const HELD_ACTS: readonly HeldAct[] = ['SELL NOW', 'WAIT', 'KEEP', 'SELL'];
+/** One stock held, in this portfolio. `until`: with WAIT, the day the AI would look again (YYYY-MM-DD). */
+export type HeldAi = { word: HeldWord, short: string, why: string, act?: HeldAct, until?: string };
 /** One run of the first question: the portfolio as it stands and each stock that could be added. */
 export type Reading = {
   asked: string
@@ -36,6 +61,14 @@ export type Reading = {
   candidates: string[]
   stands: Stands
   rows: Record<string, RowAi>
+  /** Its word on each stock held, by symbol: empty in a reading kept before it was asked for (2026-11-29). */
+  held?: Record<string, HeldAi>
+  /**
+   * The plan's steps the AI was asked to speak to (SELL SOME, YOUR CALL), by symbol: what it says of a step is shown
+   * only while the plan still says that step, and the page asks again once the steps differ. None in a reading kept
+   * before they were sent.
+   */
+  steps?: Record<string, PlanSent>
   sources: AiSource[]
   model?: string
 };
@@ -65,21 +98,20 @@ export type PortfolioAiState = {
 export const NO_AI_STATE: PortfolioAiState = {readings: {}, mixes: {}, failed: {}};
 
 /** A holding as it is sent: its share of the portfolio and its gain in %, never dollars. */
-export type HoldingAsked = { symbol: string, name: string, share: number, gain?: number, sector?: string, group?: string, facts: ViewFacts };
+export type HoldingAsked = {
+  symbol: string, name: string, share: number, gain?: number, sector?: string, group?: string, facts: ViewFacts
+  /** What the tested plan says of it, the share of the portfolio the plan would keep of a stock to sell down, and the weeks held. */
+  plan?: PlanSent, keepShare?: number, weeks?: number
+};
 /** A stock that could be added, as it is sent: with the holdings its price moved closely with over the past year. */
 export type CandidateAsked = { symbol: string, name: string, sector?: string, group?: string, movesWith?: string[], facts: ViewFacts };
 export type PortfolioAsked = { portfolio: string, holdings: HoldingAsked[], cashShare: number, limitPercent?: number, bets?: number };
 export type StandsRequest = PortfolioAsked & { candidates: CandidateAsked[] };
-export type MixRequest = PortfolioAsked & { ticked: CandidateAsked[] };
 
 /** As many as the server takes (tools/claude/portfolio-ai.js). */
 export const MOST_HOLDINGS = 30;
-export const MOST_CANDIDATES = 20;
-export const MOST_TICKED = 10;
-export const LEAST_TICKED = 2;
-const MOST_MOVES_WITH = 10;
 
-export type HeldInput = { symbol: string, value?: number, gainPercent?: number };
+export type HeldInput = { symbol: string, value?: number, gainPercent?: number, plan?: string, keepValue?: number, weeks?: number };
 
 const oneDecimal = (value: number): number => Math.round(value * 10) / 10 || 0;
 const nameOf = (stock: Stock, symbol: string): string => stock.quote?.displayName || stock.quote?.shortName || symbol;
@@ -101,10 +133,14 @@ export function portfolioAsked(o: {
     }
     const sector = stock.equity?.company?.sector || undefined;
     const group = letters.get(it.symbol)?.letter;
+    const plan = PLANS_SENT.find(word => word === it.plan);
+    const keeps = plan === 'SELL SOME' && it.keepValue !== undefined && it.keepValue >= 0 && it.keepValue <= it.value;
     return [{
       symbol: it.symbol, name: nameOf(stock, it.symbol), share: oneDecimal(it.value / worth * 100),
       ...(it.gainPercent !== undefined && Number.isFinite(it.gainPercent) ? {gain: oneDecimal(it.gainPercent)} : {}),
       ...(sector ? {sector} : {}), ...(group ? {group} : {}),
+      ...(plan ? {plan} : {}), ...(keeps ? {keepShare: oneDecimal(it.keepValue! / worth * 100)} : {}),
+      ...(it.weeks !== undefined && Number.isInteger(it.weeks) && it.weeks >= 0 ? {weeks: it.weeks} : {}),
       facts: factsFor(stock, o.now, undefined, o.context),
     }];
   }).slice(0, MOST_HOLDINGS);
@@ -116,27 +152,7 @@ export function portfolioAsked(o: {
   };
 }
 
-/** A stock that could be added, as it is sent: its figures, and the holdings it moved closely with (closest first). */
-export function candidateAsked(symbol: string, o: {
-  stocks: ReadonlyMap<string, Stock>, held: Stock[], tied: TiedGroups, now: Date, context: FactsContext,
-}): CandidateAsked | undefined {
-  const stock = o.stocks.get(symbol);
-  if (!stock) {
-    return undefined;
-  }
-  const sector = stock.equity?.company?.sector || undefined;
-  const group = groupBySymbol(o.tied).get(symbol)?.letter;
-  const movesWith = o.held
-    .map(other => ({symbol: other.quote?.symbol ?? '', c: other === stock ? undefined : pairCorrelation(stock, other)}))
-    .filter(it => it.symbol && it.symbol !== symbol && it.c !== undefined && it.c >= LINKED_CORRELATION)
-    .sort((a, b) => b.c! - a.c!)
-    .slice(0, MOST_MOVES_WITH)
-    .map(it => it.symbol);
-  return {
-    symbol, name: nameOf(stock, symbol), ...(sector ? {sector} : {}), ...(group ? {group} : {}),
-    movesWith, facts: factsFor(stock, o.now, undefined, o.context),
-  };
-}
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 const isObject = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const isText = (value: unknown): value is string => typeof value === 'string';
@@ -148,6 +164,14 @@ function sourcesOf(value: unknown): AiSource[] {
     .map(it => ({title: it['title'], url: it['url']})) : [];
 }
 
+/**
+ * Whether an answer speaks of a typical result. The page shows a bad and a good case only (the owner, 2026-11-29:
+ * "worst and best case should be sufficient"), and the AIs, told a typical case until then, wrote about it ("typical
+ * +4.3%"): such an answer is not shown, and the reader may ask again. "Typically" is another word and stays.
+ */
+const TYPICAL = /\btypical\b/i;
+const speaksOfTypical = (...parts: unknown[]): boolean => parts.some(part => TYPICAL.test(JSON.stringify(part) ?? ''));
+
 function readingOf(value: unknown): Reading | undefined {
   if (!isObject(value) || !isText(value['asked']) || !isSymbols(value['holdings']) || !isSymbols(value['candidates']) || !isObject(value['stands'])) {
     return undefined;
@@ -156,22 +180,46 @@ function readingOf(value: unknown): Reading | undefined {
   if (!isText(stands['leans']) || !isText(stands['lacks']) || !isText(stands['why'])) {
     return undefined;
   }
+  if (speaksOfTypical(stands, value['rows'], value['held'])) {
+    return undefined;
+  }
   const rows: Record<string, RowAi> = {};
   Object.entries(isObject(value['rows']) ? value['rows'] : {}).forEach(([symbol, row]) => {
     if (isObject(row) && AI_WORDS.includes(row['word']) && isText(row['short']) && isText(row['why'])) {
       rows[symbol] = {word: row['word'], short: row['short'], why: row['why']};
     }
   });
+  const held: Record<string, HeldAi> = {};
+  Object.entries(isObject(value['held']) ? value['held'] : {}).forEach(([symbol, row]) => {
+    if (isObject(row) && HELD_WORDS.includes(row['word']) && isText(row['short']) && isText(row['why'])) {
+      const act = HELD_ACTS.find(it => it === row['act']);
+      const until = act === 'WAIT' && isText(row['until']) && DAY.test(row['until']) ? row['until'] : undefined;
+      // A wait without its day is not shown as one: a wait has an end.
+      held[symbol] = {
+        word: row['word'], short: row['short'], why: row['why'],
+        ...(act && (act !== 'WAIT' || until) ? {act} : {}), ...(until ? {until} : {}),
+      };
+    }
+  });
+  const steps: Record<string, PlanSent> = {};
+  Object.entries(isObject(value['steps']) ? value['steps'] : {}).forEach(([symbol, step]) => {
+    const plan = PLANS_SENT.find(it => it === step);
+    if (plan) {
+      steps[symbol] = plan;
+    }
+  });
   return {
     asked: value['asked'], holdings: value['holdings'], candidates: value['candidates'],
-    stands: {leans: stands['leans'], lacks: stands['lacks'], why: stands['why']}, rows, sources: sourcesOf(value['sources']),
+    stands: {leans: stands['leans'], lacks: stands['lacks'], why: stands['why']}, rows, held,
+    ...(isObject(value['steps']) ? {steps} : {}), sources: sourcesOf(value['sources']),
     ...(isText(value['model']) ? {model: value['model']} : {}),
   };
 }
 
 function mixOf(value: unknown): MixReading | undefined {
   if (!isObject(value) || !isText(value['asked']) || !isSymbols(value['symbols']) || !isSymbols(value['holdings'])
-    || !isText(value['first']) || !value['symbols'].includes(value['first']) || !isText(value['short']) || !isText(value['why'])) {
+    || !isText(value['first']) || !value['symbols'].includes(value['first']) || !isText(value['short']) || !isText(value['why'])
+    || speaksOfTypical(value['short'], value['why'])) {
     return undefined;
   }
   return {
@@ -239,21 +287,6 @@ export function newestReading(state: PortfolioAiState, portfolio: string): Readi
 
 const sameSet = (a: string[], b: string[]): boolean => a.length === b.length && a.every(it => b.includes(it));
 
-/** The newest reading of exactly these ticked stocks, in any order. */
-export function mixFor(state: PortfolioAiState, portfolio: string, symbols: string[]): MixReading | undefined {
-  const days = state.mixes[portfolio];
-  if (!days || symbols.length < LEAST_TICKED) {
-    return undefined;
-  }
-  for (const day of Object.keys(days).sort().reverse()) {
-    const found = [...days[day]].sort((a, b) => b.asked.localeCompare(a.asked)).find(it => sameSet(it.symbols, symbols));
-    if (found) {
-      return found;
-    }
-  }
-  return undefined;
-}
-
 /** Whether the reading was asked when the portfolio held other stocks than it holds now. */
 export function readingIsOld(reading: Reading, heldNow: string[]): boolean {
   return !sameSet(reading.holdings, heldNow);
@@ -274,12 +307,6 @@ export function oldReadingNote(reading: Reading, heldNow: string[]): string {
     : missing.length <= 3 ? `asked without ${missing.join(', ')}` : `asked without ${missing.length} of its stocks`;
 }
 
-/** The AI's word in plain case: set small beside the tested figures, it must not read as a second mark. */
-// Each row's word says it is the AI's, and none is "Add", the word of the row's button that records a purchase: a
-// review read "Add" as the page's own word once the column's heading had scrolled away.
-export const WORD_SAID: Record<AiWord, string> = {ADD: 'AI: fits', WAIT: 'AI: wait', SKIP: 'AI: skip'};
-/** The AI's own word as it may begin its few words with it ("Wait for results"): left out of them in a row. */
-const WORD_WRITTEN: Record<AiWord, string> = {ADD: 'Add', WAIT: 'Wait', SKIP: 'Skip'};
 /** `short`: the few words the row shows after the word; `said`: the few words as the AI wrote them, for the pointer. */
 export type AiCell = { word: string, short: string, said: string, tip: string };
 
@@ -297,15 +324,73 @@ function withoutWord(short: string, word: string): string {
     : short;
 }
 
-/** A row's cell: the word, its few words and the sentence at the pointer. */
-export function aiCellOf(reading: Reading | undefined, symbol: string): AiCell | undefined {
-  const row = reading?.rows[symbol];
+/** The AI's word on a stock held, as a row says it: that it is the AI's, in plain case. */
+export const HELD_SAID: Record<HeldWord, string> = {FINE: 'AI: fine', WATCH: 'AI: watch', RETHINK: 'AI: rethink'};
+const HELD_WRITTEN: Record<HeldWord, string> = {FINE: 'Fine', WATCH: 'Watch', RETHINK: 'Rethink'};
+/** The words that ask for attention first: in the tally, and when the column orders the rows. */
+const HELD_ORDER: readonly HeldWord[] = ['RETHINK', 'WATCH', 'FINE'];
+
+/** A held stock's cell: the AI's word, its few words and the sentence at the pointer. */
+export function heldCellOf(reading: Reading | undefined, symbol: string): AiCell | undefined {
+  const row = reading?.held?.[symbol];
   if (!row) {
     return undefined;
   }
-  return {
-    word: WORD_SAID[row.word], short: withoutWord(row.short, WORD_WRITTEN[row.word]), said: row.short, tip: row.why,
-  };
+  return {word: HELD_SAID[row.word], short: withoutWord(row.short, HELD_WRITTEN[row.word]), said: row.short, tip: row.why};
+}
+
+/**
+ * What the AI suggests for a stock held, in the row's own few words: what it would do about the plan's step where it
+ * answered to one ("wait until Dec 20", "sell now", "keep", "sell"), else its word ("fine", "watch", "rethink").
+ * `step`: it speaks to a step of the plan; `differs`: it would not do what the step says today.
+ */
+export function heldSuggestion(row: HeldAi): { text: string, step: boolean, differs: boolean } {
+  switch (row.act) {
+    case 'WAIT':
+      return {text: `wait until ${shortDayOf(row.until ?? '')}`, step: true, differs: true};
+    case 'SELL NOW':
+      return {text: 'sell now', step: true, differs: false};
+    case 'KEEP':
+      return {text: 'keep', step: true, differs: false};
+    case 'SELL':
+      return {text: 'sell', step: true, differs: false};
+    default:
+      return {text: HELD_WRITTEN[row.word].toLowerCase(), step: false, differs: false};
+  }
+}
+
+/** What the AI may say of each step of the plan that asks for something (as the server keeps it). */
+const ACTS_OF: Partial<Record<PlanSent, readonly HeldAct[]>> = {'SELL SOME': ['SELL NOW', 'WAIT'], 'YOUR CALL': ['KEEP', 'SELL']};
+
+/**
+ * The AI's word on a stock held, with what it said of the plan's step only while that still answers the step: the
+ * plan says the same kind of step today (a "keep" given to YOUR CALL says nothing of a SELL SOME that came since),
+ * and a wait is still before its day. Otherwise its word alone.
+ */
+export function heldToday(row: HeldAi, plan: PlanSent | undefined, today: string): HeldAi {
+  const answers = !!row.act && !!plan && !!ACTS_OF[plan]?.includes(row.act) && (row.act !== 'WAIT' || (!!row.until && row.until > today));
+  return answers ? row : {word: row.word, short: row.short, why: row.why};
+}
+
+/** "Dec 20" for 2026-12-20: a day of the calendar, whatever this computer's time zone. */
+function shortDayOf(day: string): string {
+  const [, month, date] = day.split('-').map(Number);
+  return month >= 1 && month <= 12 && date ? `${MONTHS[month - 1]} ${date}` : day;
+}
+
+/** "1 rethink · 3 watch · 5 fine": the AI's words on the stocks held now, the ones that ask for attention first. */
+export function heldTally(reading: Reading | undefined, heldNow: string[]): string {
+  const words = heldNow.map(symbol => reading?.held?.[symbol]?.word).filter((word): word is HeldWord => !!word);
+  return HELD_ORDER.map(word => [word, words.filter(it => it === word).length] as const)
+    .filter(([, count]) => count > 0)
+    .map(([word, count]) => `${count} ${HELD_WRITTEN[word].toLowerCase()}`)
+    .join(' · ');
+}
+
+/** For ordering the rows by the AI's word: the more it asks for attention, the higher; nothing without a word. */
+export function heldRank(reading: Reading | undefined, symbol: string): number | undefined {
+  const word = reading?.held?.[symbol]?.word;
+  return word ? HELD_ORDER.length - HELD_ORDER.indexOf(word) : undefined;
 }
 
 /** The portfolio as it stands, as figures with their names; the sentence is at the pointer on each. */
@@ -315,8 +400,6 @@ export function standsFacts(reading: Reading): Fact[] {
     {label: 'Lacks', value: reading.stands.lacks, tip: reading.stands.why},
   ];
 }
-
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** "Nov 21": the day it was asked, in this computer's time zone. */
 export function askedOn(asked: string): string {
@@ -331,13 +414,12 @@ export const NOT_TESTED = 'not tested';
 // details from a row and found "Wait" there under the same name, beside this column's "skip", and could not tell
 // which AI had been told the portfolio. This one is named as in the plan box, everywhere it speaks.
 export const AI_COLUMN = `${STANDS_TITLE} · ${NOT_TESTED}`;
-export const AI_COLUMN_HELP = 'The AI\'s own word on adding this stock to this portfolio, told what the portfolio holds: fits, wait or ' +
-  'skip, with its reason where you point. Not tested: it changes no size, no mark and no step of the plan. (The Watchlist\'s AI ' +
-  'is another: it sees a stock alone, never a portfolio.)';
+/** What the column of the AI's words in "What you own" is, where its heading is pointed at or reached. */
+export const HELD_COLUMN_HELP = 'The AI\'s own word on each stock you hold, told what the portfolio holds: fine, watch or rethink, ' +
+  'with its reason where you point. Not tested: it changes no step of the plan, no size and no mark.';
 export const ASK_STANDS = (portfolio: string): string => `Ask AI about ${portfolio}`;
 export const ASK_STANDS_TIP = 'The AI (Claude Code on this computer) is told what this portfolio holds, as shares of it (no amounts, no ' +
-  'name), and the figures of each stock in "Could add". It says what the portfolio leans on and lacks, and fits, wait or skip ' +
-  'for each stock. Not tested.';
+  'name). It says what the portfolio leans on and lacks, with a word on each stock you hold. Not tested.';
 /**
  * Under an AI button that waits while the AI answers another question (it answers one at a time): what it waits for.
  * Review N found the button in the link's blue for minutes, a click doing nothing. Nothing while the button's own
@@ -351,11 +433,7 @@ export function aiWaiting(asking: AskingNow | undefined, portfolio: string | und
     : asking.kind === 'stands' ? 'reading this portfolio' : 'reading the ticked stocks';
   return `The AI is ${what} now. You can ask this when it is done.`;
 }
-export const ASK_MIX = (count: number): string => `Ask AI about these ${count}`;
-export const ASK_MIX_TIP = 'The AI is told what this portfolio holds and the ticked stocks\' figures, and says which one it would add ' +
-  'first. Not tested; it changes no amount.';
-export const ASKING_STANDS = 'Reading this portfolio and the stocks that could be added: one to three minutes, at most five.';
-export const ASKING_MIX = 'Reading the ticked stocks against this portfolio: up to three minutes.';
+export const ASKING_STANDS = 'Reading this portfolio, each stock in it and the stocks that could be added: one to three minutes, at most five.';
 export const OLD_READING = 'asked when it held other stocks';
 
 export function aiFailureText(reason: string): string {

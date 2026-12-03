@@ -23,7 +23,8 @@
     </ul>
   </div>
   <!-- A purchase and a sale are what the plan asks for, so they come first; "Edit" corrects what is recorded. -->
-  <div class="actions">
+  <p class="kept-note" *ngIf="keptByBroker">Alpaca keeps this holding's record. Place orders with "Order…" in the Portfolio table.</p>
+  <div class="actions" *ngIf="!keptByBroker">
     <button mat-stroked-button type="button" data-opens="bought" (click)="startRecording('bought')">Bought more</button>
     <button mat-stroked-button type="button" data-opens="sold" (click)="startRecording('sold')">Sold some</button>
     <button mat-button type="button" data-opens="edit" (click)="startEdit()">Edit</button>
@@ -39,7 +40,7 @@
   <div class="fields">
     <label>
       <span>Shares bought</span>
-      <input type="number" name="boughtShares" min="0" step="any" inputmode="decimal" autocomplete="off" appFocusWhenShown [(ngModel)]="boughtShares">
+      <input type="number" name="boughtShares" data-money min="0" step="any" inputmode="decimal" autocomplete="off" appFocusWhenShown [(ngModel)]="boughtShares">
     </label>
     <label>
       <span>Price paid</span>
@@ -70,7 +71,7 @@
   <div class="fields">
     <label>
       <span>Shares sold</span>
-      <input type="number" name="soldShares" min="0" step="any" inputmode="decimal" autocomplete="off" appFocusWhenShown [(ngModel)]="soldShares">
+      <input type="number" name="soldShares" data-money min="0" step="any" inputmode="decimal" autocomplete="off" appFocusWhenShown [(ngModel)]="soldShares">
     </label>
     <!-- The price matters only for the cash: without a record of cash there is nothing to add it to. -->
     <label *ngIf="cash !== undefined">
@@ -96,7 +97,7 @@
   <div class="fields">
     <label>
       <span>Shares</span>
-      <input type="number" name="shares" min="0" step="any" inputmode="decimal" autocomplete="off" [(ngModel)]="shares">
+      <input type="number" name="shares" data-money min="0" step="any" inputmode="decimal" autocomplete="off" [(ngModel)]="shares">
     </label>
     <label>
       <span>Price paid</span>

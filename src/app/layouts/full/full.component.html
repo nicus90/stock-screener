@@ -4,12 +4,14 @@
 <header class="app-bar">
   <h1 class="brand">
     <mat-icon aria-hidden="true">candlestick_chart</mat-icon>
-    Stock Screener
+    <span class="brand-name">Stock Screener</span>
   </h1>
   <!-- The two views of the one page: what you own and its plan, and the stocks you watch. -->
   <nav class="views" aria-label="Views">
     <a routerLink="/portfolio" routerLinkActive="chosen" ariaCurrentWhenActive="page">Portfolio</a>
     <a routerLink="/watchlist" routerLinkActive="chosen" ariaCurrentWhenActive="page">Watchlist</a>
+    <a routerLink="/screen" routerLinkActive="chosen" ariaCurrentWhenActive="page">Screen</a>
+    <a routerLink="/investors" routerLinkActive="chosen" ariaCurrentWhenActive="page">Investors</a>
   </nav>
   <div class="prices">
     <!-- A reload that failed is said here, in place of the quiet time: the prices on the page are the old ones. The
@@ -21,6 +23,12 @@
     <button type="button" class="reload" [class.loading]="loading" [disabled]="loading" (click)="status.reload()">
       <mat-icon aria-hidden="true">refresh</mat-icon>
       <span>{{ loading ? 'Loading prices' : failed ? 'Try again' : 'Reload prices' }}</span>
+    </button>
+    <!-- For sharing the screen: every dollar amount and count of shares on the page reads "***" while it is pressed. -->
+    <button type="button" class="reload mask" [attr.aria-pressed]="mask.hidden" (click)="mask.toggle()"
+            matTooltip="For sharing your screen: hides every dollar amount and number of shares on the page. Percentages stay.">
+      <mat-icon aria-hidden="true">{{ mask.hidden ? 'visibility' : 'visibility_off' }}</mat-icon>
+      <span>{{ mask.hidden ? 'Show amounts' : 'Hide amounts' }}</span>
     </button>
   </div>
 </header>

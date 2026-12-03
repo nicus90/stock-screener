@@ -24,6 +24,10 @@ import {casesFor} from "../sizing";
 import {JUMP_NOTE, jumpNote, jumpWithin} from "../price-jump";
 import {CHECK_AFTER_DAYS, dayAfter} from "../claude-view-record";
 import {shortDay} from "../claude-view";
+import {CheckWheelComponent} from "../check-wheel/check-wheel.component";
+import {WHEEL_HOW_TO_READ, WHEEL_NOTE, WHEEL_TITLE, wheelOf} from "../check-wheel/wheel";
+import {TestedChecksCellComponent} from "../cells/tested-checks/tested-checks-cell.component";
+import {TestedChecks, testedChecksOf} from "../tested-checks";
 
 type ContextLine = { mark: 'plus' | 'minus' | 'neutral', text: string };
 
@@ -92,6 +96,15 @@ export const FELL_BETWEEN_TIP = 'In the tests: of the stocks marked DIP BUY, how
   '13 weeks of the mark, the calm ones and the volatile ones apart. There is no figure for the stocks between the two, ' +
   'so the range of the two is given.';
 
+/**
+ * Under "Risk of this stock" when the year of daily prices did not load (today's quote did): the part went missing
+ * without a word, and the fall read as "a gradual slide" (blind review 61, 2026-11-28).
+ */
+export const NO_HISTORY = 'The year of prices did not load today, so its swings and its biggest one-day fall are not known. ' +
+  'Reload prices to see them.';
+/** What the fall says without that year of prices: nothing worked out from it. */
+const NO_HISTORY_FALL = 'not known: the year of prices did not load';
+
 const NO_VERDICT_TEXT: Record<NoVerdict, string> = {
   'fund': "A fund has no profit of its own, so the mark, which rests on a company's growth, does not apply.",
   'too-new': 'This company is too young for the tested rule, which needs 8 reported quarters and a year of prices. ' +
@@ -114,7 +127,7 @@ const REVISION_DAYS = 20;
   // does for a reader who came by the keyboard. Not a stop for the Tab key.
   host: {tabindex: '-1'},
   standalone: true,
-  imports: [NgIf, NgForOf, DropReadingComponent, MoreComponent, MoreRestDirective, BusinessFactsComponent, ClaudeViewDetailComponent, FigTextComponent, MatTooltipModule],
+  imports: [NgIf, NgForOf, DropReadingComponent, MoreComponent, MoreRestDirective, BusinessFactsComponent, ClaudeViewDetailComponent, FigTextComponent, MatTooltipModule, CheckWheelComponent, TestedChecksCellComponent],
   templateUrl: "./signal-detail.component.html",
   styleUrls: ["./signal-detail.component.scss"]
 })
@@ -205,6 +218,13 @@ export class SignalDetailComponent implements OnChanges {
   /** Leads into the headlines of that week; they are shown until the news was read. */
   headlinesIntro = '';
   headlines: Headline[] = [];
+  /** The investor checklists on one round chart (check-wheel/): set when at least one check could be made. */
+  hasWheel = false;
+  readonly wheelTitle = WHEEL_TITLE;
+  readonly wheelNote = WHEEL_NOTE;
+  readonly wheelHowToRead = WHEEL_HOW_TO_READ;
+  /** For a DIP BUY, the two checklist results that passed their tests: shown apart from the wheel, as tested. */
+  testedChecks?: TestedChecks;
 
   ngOnChanges(): void {
     const stock = this.stock;
@@ -220,6 +240,8 @@ export class SignalDetailComponent implements OnChanges {
     this.lead = signal ? signal.headline : NO_VERDICT_TEXT[this.noVerdict];
 
     const isDipBuy = signal?.verdict === 'DIP BUY';
+    this.hasWheel = !!signal && !!wheelOf(stock);
+    this.testedChecks = this.hasWheel ? testedChecksOf(stock, signal) : undefined;
     const since = isDipBuy ? this.sinceFact(symbol, stock.quote?.price) : undefined;
     this.facts = signal ? [...verdictFacts(signal), ...(since ? [since] : [])] : [];
     this.tests = isDipBuy ? DIP_BUY_TEST_NOTES : [];
@@ -245,7 +267,10 @@ export class SignalDetailComponent implements OnChanges {
     if (losing) {
       this.riskFacts = [...this.riskFacts, losing];
     }
+    // Said where a mark's risk would stand: a stock with no mark (a fund, too young, no data) has no such part to miss.
+    const history = hasHistory(stock);
     this.otherRisks = [
+      history || !signal ? '' : NO_HISTORY,
       jump ? jumpNote(jump) : '',
       signal?.rareInTests ?? '',
       signal?.earningsInDays !== undefined ? resultsSoonLine(signal.earningsInDays) : '',
@@ -264,8 +289,8 @@ export class SignalDetailComponent implements OnChanges {
     this.contextTip = this.context.map(it => `${it.mark === 'plus' ? '+' : it.mark === 'minus' ? '−' : '·'} ${it.text}`).join('\n');
 
     this.headlines = this.news?.headlines ?? [];
-    this.fall = dropFacts(this.news, signal?.belowHigh);
-    this.fallFact = dropFact(this.news, signal?.belowHigh);
+    this.fall = dropFacts(this.news, signal?.belowHigh, history);
+    this.fallFact = dropFact(this.news, signal?.belowHigh, history);
     this.headlinesIntro = headlinesLine(this.news);
   }
 
@@ -343,9 +368,12 @@ export class SignalDetailComponent implements OnChanges {
  * stock more than a third below its high showed a fall of 9% eight months before, with the cheerful headlines of
  * that week, under "Why it dropped" (a review, 2026-11-27), and read as the cause.
  */
-export function dropFacts(news: DropNews | undefined, belowHigh?: number): string {
+export function dropFacts(news: DropNews | undefined, belowHigh?: number, history = true): string {
   if (!news) {
     return '';
+  }
+  if (!history) {
+    return `The biggest one-day fall is ${NO_HISTORY_FALL}.`;
   }
   if (!news.drop) {
     return `No single day fell ${BIG_DROP_PERCENT}%+ since the high: a gradual slide rather than one news event.`;
@@ -368,11 +396,15 @@ export function dropFacts(news: DropNews | undefined, belowHigh?: number): strin
  * 36% drop". The sentence that says it (`dropFacts`) stood in sight, some 20 words around three figures (a review of the
  * page's words, 2026-11-28); it opens with the details' other sentences. Nothing until the news was looked up.
  */
-export function dropFact(news: DropNews | undefined, belowHigh?: number): MarkFact | undefined {
+export function dropFact(news: DropNews | undefined, belowHigh?: number, history = true): MarkFact | undefined {
   if (!news) {
     return undefined;
   }
   const label = 'Biggest one-day fall';
+  // Without the year of prices there is no fall to measure: "under 4%, a gradual slide" stood here (blind review 61).
+  if (!history) {
+    return {label, value: NO_HISTORY_FALL, quiet: true};
+  }
   if (!news.drop) {
     return {label, value: `under ${BIG_DROP_PERCENT}% · a gradual slide, not one news event`};
   }
@@ -468,4 +500,9 @@ function signed(value: number): string {
   const fixed = value.toFixed(1);
   // A change that rounds to nothing is "0.0", never "-0.0"; the true minus, as everywhere else on the page.
   return Number(fixed) === 0 ? '0.0' : `${Number(fixed) > 0 ? '+' : ''}${fixed.replace('-', '−')}`;
+}
+
+/** The year of daily prices loaded for the stock: the fall, the swings and the jump are worked out from it. */
+function hasHistory(stock: Stock): boolean {
+  return !!stock.chart?.prices?.length && !!stock.chart.timeStamps?.length;
 }

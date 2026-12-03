@@ -13,14 +13,18 @@ import {ProjectionRangeCellComponent} from "./cells/projection-range/projection-
 import {AnalystRecommendationCellComponent} from "./cells/analyst-recommendation/analyst-recommendation-cell.component";
 import {OwnershipCellComponent} from "./cells/ownership/ownership-cell.component";
 import {SectorDistributionWidgetComponent} from "./sector-distribution-widget/sector-distribution-widget.component";
-import {NgForOf, NgIf, NgSwitch, NgSwitchCase, NgSwitchDefault} from "@angular/common";
+import {NgForOf, NgIf, NgSwitch, NgSwitchCase, NgSwitchDefault, NgTemplateOutlet} from "@angular/common";
 import {MatButtonModule} from "@angular/material/button";
 import {MatButtonToggleModule} from "@angular/material/button-toggle";
 import {MatTooltipModule} from "@angular/material/tooltip";
 import {MatSnackBar, MatSnackBarModule} from "@angular/material/snack-bar";
 import {FormsModule} from "@angular/forms";
+import {MatAutocompleteModule} from "@angular/material/autocomplete";
+import {SymbolSuggestComponent} from "../shared/symbol-suggest/symbol-suggest.component";
 import {SymbolCellComponent} from "./cells/symbol/symbol-cell.component";
 import {NoVerdict, SignalCellComponent} from "./cells/signal/signal-cell.component";
+import {TestedChecksCellComponent} from "./cells/tested-checks/tested-checks-cell.component";
+import {TESTED_CHECKS_COLUMN, TESTED_CHECKS_HELP, testedChecksOf} from "./tested-checks";
 import {GrowthCell, GrowthCellComponent} from "./cells/growth/growth-cell.component";
 import {VolatilityCellComponent} from "./cells/volatility/volatility-cell.component";
 import {inject} from "@angular/core";
@@ -34,17 +38,18 @@ import {SignalDetailComponent} from "./signal-detail/signal-detail.component";
 import {BookNotice, PortfolioSettings, PositionsCardComponent, SavedIn} from "./positions-card/positions-card.component";
 import {PositionPanelComponent, Trade} from "./position-panel/position-panel.component";
 import {money, shareCount} from "./format";
-import {Portfolio, Position, withoutPosition, withPosition} from "./positions";
+import {Portfolio, Position, WeekBuy, weekBuysHeld, weekBuysOn, withoutPosition, withPosition} from "./positions";
 import {
   activeOf, addPortfolio, loadBook, parseBook, PortfolioBook, reconcile, removePortfolio, renamePortfolio, saveBook,
-  NamedPortfolio, selectPortfolio, stamped, symbolsHeld, withActive
+  NamedPortfolio, selectPortfolio, stamped, symbolsHeld, withActive, withSettings, BROKER_ACCOUNT, isKeptByBroker, withBrokerCopy
 } from "./portfolio-book";
+import {AUTO_SYNC, BrokerService, BrokerSettings, Waiting} from "./broker/broker.service";
 import {PortfolioStoreService} from "./portfolio-store.service";
 import {StoreService} from "./store.service";
 import {ListEditorComponent} from "./list-editor/list-editor.component";
 import {PlanCardComponent} from "./plan-card/plan-card.component";
 import {PlanEvidenceComponent} from "./plan-evidence/plan-evidence.component";
-import {PlanStep, toDoVerbs} from "./plan";
+import {asks, PlanStep, StepKind, toDoKinds, toDoVerbs} from "./plan";
 import {planFor, PortfolioPlan} from "./portfolio-plan";
 import {losingMoney, losingMoneyFact} from "./loss-risk";
 import {
@@ -72,10 +77,9 @@ import {
   swingTier,
   whyNoVerdict
 } from "./signal";
-import {factsOf, StockFacts} from "./stock-facts";
 import {caseOf, StockCase} from "./case-against";
 import {alsoFits, Findable, findMatches, notFound} from "./find-stock";
-import {costDistributionFor, trendFor, volatilityFor} from "./market-math";
+import {costDistributionFor, firstDayOf, trendFor, volatilityFor} from "./market-math";
 import {jumpNote, jumpWithin, PriceJump} from "./price-jump";
 import {CostDistributionCellComponent} from "./cells/cost-distribution/cost-distribution-cell.component";
 import {TrendCellComponent} from "./cells/trend/trend-cell.component";
@@ -93,9 +97,21 @@ import {
 import {copyLine, evidenceLine, joinNotes, recorderLine} from "./status-lines";
 import {AiCount, aiTallyOf, DipCandidate, DipCandidatesComponent} from "./dip-candidates/dip-candidates.component";
 import {latestQuoteTime, PriceStatusService} from "./price-status.service";
-import {CouldAddComponent} from "./could-add/could-add.component";
+import {MoveSettings, MoveShown} from "./buy-move/buy-move.component";
+import {PortfolioTableComponent} from "./portfolio-table/portfolio-table.component";
+import {
+  AUTO_ASK, autoAskOf, AutoKind, BUSY_RETRY_MS, counted, loadCounts, MOST_BUSY_RETRIES, moveKeyOf, saveCounts, SETTLE_MS, standsKeyOf, stepsAskedOf,
+} from "./auto-ask";
+import {MOST_HOLDINGS, newestReading, planSent, readingIsOld} from "./portfolio-ai";
+import {holdingPlans} from "./plan";
+import {HeadAi, PortfolioHeadComponent} from "./portfolio-head/portfolio-head.component";
+import {headOf, HeadView, notesOf} from "./portfolio-head/head-view";
+import {AskState, NOT_ASKABLE, oneAsk, OneAsk} from "./one-ask";
+import {PortfolioAiService} from "./portfolio-ai.service";
+import {DEFAULT_BUDGET_PERCENT} from "./buy-plan/plan-input";
+import {MovePortfolio} from "./buy-move/move-input";
 import {FocusWhenShownDirective} from "./focus-when-shown.directive";
-import {Addition, Recommendation, RowReading, SizingInput} from "./recommendations";
+import {Recommendation, SizingInput} from "./recommendations";
 import {PageView} from "./page-view";
 import {finalize, map, of, Subscription, switchMap} from "rxjs";
 
@@ -107,7 +123,7 @@ export type ViewMode = 'decision' | 'all';
  * context no test used, and the range says again what stands beside the mark (how far the price dropped): both
  * are under "All columns".
  */
-const DECISION_COLUMNS = ['symbol', 'group', 'signal', 'price', 'growth', 'earnings', 'volatility', 'oneYear', 'claudeView'];
+const DECISION_COLUMNS = ['symbol', 'group', 'signal', 'price', 'growth', 'earnings', 'volatility', 'oneYear', 'claudeView', 'testedChecks'];
 /** The same in the table at the top, in "Dip candidates": there a column also says which list a stock is in. */
 const DIP_DECISION_COLUMNS = [...DECISION_COLUMNS, 'list'];
 /** Where a click on "Claude · not tested" puts each of its words; a stock with no view comes last. */
@@ -118,7 +134,17 @@ const PANE_STORAGE_KEY = 'watchlist.candidates';
 /** How long a message with "Undo" stays: long enough to read it, look at what changed and reach the button. */
 const UNDO_MS = 30_000;
 /** A holding as a stock's details show it: in which portfolio, and what that portfolio's forms need. */
-type Stake = { id: string, name: string, row: PositionRow, budget?: number, cash?: number, keep?: number };
+type Stake = { id: string, name: string, row: PositionRow, budget?: number, cash?: number, keep?: number, kept: boolean };
+/**
+ * What the page asked the view's AI by itself: which reading of the holdings and which buy (their keys in what it
+ * already asked, and the buy's fingerprint), and where the day's count is kept.
+ */
+type AskedItself = { stands?: string, move?: string, fingerprint?: string, storage: Storage | undefined };
+/**
+ * One "Ask the AI", by a click or by the page itself: the portfolio it is about (an answer never starts a question
+ * about another one), whether the buy's AI follows the holdings' answer, and whether the server took the question.
+ */
+type AskRun = { portfolio: string, thenMove: boolean, taken: boolean, itself?: AskedItself };
 
 /** The link in a stock's details that returns to the portfolio's view, whose first box is "Your plan today". */
 const BACK_TO_PLAN = 'Back to your plan';
@@ -147,6 +173,8 @@ export type ListState = 'loading' | 'ready' | 'error' | 'empty';
   standalone: true,
   imports: [
     SmartTableComponent,
+    MatAutocompleteModule,
+    SymbolSuggestComponent,
     PriceCellComponent,
     SymbolCellComponent,
     PercentChangeCellComponent,
@@ -160,7 +188,9 @@ export type ListState = 'loading' | 'ready' | 'error' | 'empty';
     NgSwitch,
     NgSwitchCase,
     NgSwitchDefault,
+    NgTemplateOutlet,
     SignalCellComponent,
+    TestedChecksCellComponent,
     SignalDetailComponent,
     PositionsCardComponent,
     PositionPanelComponent,
@@ -168,7 +198,8 @@ export type ListState = 'loading' | 'ready' | 'error' | 'empty';
     PlanCardComponent,
     PlanEvidenceComponent,
     DipCandidatesComponent,
-    CouldAddComponent,
+    PortfolioTableComponent,
+    PortfolioHeadComponent,
     EarningsDateCellComponent,
     DebtEquityCellComponent,
     CostDistributionCellComponent,
@@ -405,7 +436,14 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
   evidenceText = '';
   private evidenceNote = '';
   private copyNote = '';
-  readonly today = localDay(new Date());
+  /**
+   * The local calendar day, read from the clock each time. It was read once, when the page opened: a tab left open
+   * over midnight then counted the days held and the week's buys from yesterday, and a reload of the prices wrote
+   * the new day's readings into yesterday's entry of the daily log (an audit, 2026-12-01).
+   */
+  get today(): string {
+    return localDay(new Date());
+  }
   /** "Why it dropped" context per symbol, fetched once for each stock that is in a dip. */
   private dropNews = new Map<string, DropNews>();
   private newsRequested = new Set<string>();
@@ -445,31 +483,68 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
   plan: PlanStep[] = [];
   /** What the plan expects in each portfolio, by its id: the verbs of its steps that ask for something, named on that portfolio's button. */
   toDo: Record<string, string[]> = {};
+  /** The same by kind of step, once each: the dots on that portfolio's tab. */
+  planKinds: Record<string, string[]> = {};
   /** What the portfolio's box is given while prices are still arriving: no plan for its rows and nothing on the buttons, as its plan lines show none. */
   readonly noSteps: PlanStep[] = [];
   readonly nothingYet: Record<string, string[]> = {};
   /** The stocks marked DIP BUY that the portfolio being shown does not hold, each sized for it: its "Could add". */
   recommendations: Recommendation[] = [];
-  /** The first of them worked out in words, which "Could add" shows under its table. */
-  reading?: RowReading;
-  /**
-   * For the split of the cash in "Could add": the stocks the shown portfolio holds that are marked and under their
-   * share (its last rows), and what the sizes were worked out from. The cash itself is the shown portfolio's.
-   */
-  additions: Addition[] = [];
   sizing?: SizingInput;
-  /** How many of the shown portfolio's holdings have no price today: the sizes leave them out, and they are held all the same. */
-  unpricedHeld = 0;
-  /** The stocks marked DIP BUY when last checked that the shown portfolio does not hold and that could not be checked today: "Could add" names them. */
-  couldAddUnchecked: string[] = [];
-  /** The names of the companies in "Could add", by symbol: each shows where the pointer rests on its symbol. */
-  couldAddNames: Record<string, string> = {};
-  /** What the page knows of each of those stocks itself: how far it dropped, how it grows, and two pieces of context. */
-  couldAddFacts: Record<string, StockFacts> = {};
-  /** The case against each of those stocks: how much its price swings, and what speaks against it among the context. */
-  couldAddCases: Record<string, StockCase> = {};
-  /** Today's price of each of those stocks: a row of "Could add" records a purchase starting from it. */
-  couldAddPrices: Record<string, number> = {};
+  /** The owner's other portfolios, valued today, that "This week's buy" can count and spend from too. */
+  moveOthers: { id: string, name: string }[] = [];
+  /** The portfolio shown, then the ones it counts: what "This week's buy" is worked out from. */
+  movePortfolios: MovePortfolio[] = [];
+  /** The case against each stock marked DIP BUY that any of those portfolios could buy or add to, by symbol. */
+  moveCases: Record<string, StockCase> = {};
+  /** The names of those companies, by symbol. */
+  moveNames: Record<string, string> = {};
+  /** The stocks marked DIP BUY when last checked that the shown portfolio does not hold and that could not be checked today: "This week's buy" names them. */
+  moveUnchecked: string[] = [];
+  /** What each of those portfolios holds, by its id: a purchase of a stock held is added to it. */
+  movePositions: Record<string, Record<string, Position>> = {};
+  /** The names of the companies in the view's table, by symbol: the stocks held and the ones the buy could add. */
+  tableNames: Record<string, string> = {};
+  /** The head of the Portfolio view: the shown portfolio today and after the steps, its risks; none while it is worth nothing. */
+  head?: HeadView;
+  /** What the AI concluded about the buy, for the head; none until it was asked. */
+  headAi?: HeadAi;
+  /** What "This week's buy" buys in the shown portfolio, as it last said. */
+  private moveShown: MoveShown = {buys: [], ask: NOT_ASKABLE};
+  /** The view's one "Ask the AI", in the bar: what a click asks (the buy, the holdings, or both, one after the other). */
+  ask: OneAsk = oneAsk(NOT_ASKABLE, NOT_ASKABLE);
+  /**
+   * The question the page has out about the holdings, and what follows its answer: the buy's AI is asked once the
+   * holdings' AI has answered (the reader takes one question at a time), about the same portfolio and in the same
+   * way (by a click, or by itself). None while nothing of the page's own is out.
+   */
+  private run?: AskRun;
+  private standsBusy = false;
+  private readonly portfolioAi = inject(PortfolioAiService);
+  private aiWatch?: Subscription;
+  /**
+   * The page asks the view's AI by itself (the owner, 2026-11-29: "AI needs to trigger automatically so that I don't
+   * have to click the button"): auto-ask.ts says when. What it asked since it was opened is not asked again by itself.
+   */
+  private readonly asksItself = inject(AUTO_ASK);
+  /** The owner's practice account at Alpaca: the server copies it into the portfolios; the page asks it to. */
+  private readonly broker = inject(BrokerService);
+  private readonly syncsItself = inject(AUTO_SYNC);
+  /** The orders still waiting at Alpaca, as of the last copy. */
+  brokerWaiting: Waiting[] = [];
+  /** The owner's switch and limits for orders at Alpaca; none until a copy was asked for. */
+  brokerSettings?: BrokerSettings;
+  /** Alpaca did not answer the last time: the portfolio shown is its last copy. */
+  brokerStale = false;
+  /** Alpaca's keys are not set (the server said so): its portfolio is a last copy the owner may delete. */
+  brokerOff = false;
+  /** The last copy the server gave: put back into every book the page makes (an Undo, an import, any change). */
+  private brokerCopy?: NamedPortfolio;
+  private readonly askedItself = new Set<string>();
+  private readonly busyLooks = new Map<string, number>();
+  private askTimer?: ReturnType<typeof setTimeout>;
+  private gone = false;
+  @ViewChild(PortfolioTableComponent) private buyMove?: PortfolioTableComponent;
   /** "Find a stock", above the lists: every stock in the lists, what is typed, and what is said when nothing fits. */
   findable: Findable[] = [];
   findText = '';
@@ -482,9 +557,12 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
   private casesCache = new WeakMap<Stock, TestedCases | null>();
   /** Every stock of the page by symbol, a new map with each load: the Portfolio view's two boxes read it for their own AI. */
   stocksBySymbol = new Map<string, Stock>();
-  private indexNow?: number;
+  indexNow?: number;
   /** One year of S&P 500 closes, to compare each position with the index since it was bought. */
   private indexHistory?: ChartSeries;
+  /** The index before that year (weeks, then months), asked once and only when a holding was bought before it. */
+  private indexHistoryLong?: ChartSeries[];
+  private longAsked = false;
 
   readonly maxMeaningfulPe = MAX_MEANINGFUL_PE;
 
@@ -503,6 +581,7 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
   @ViewChild('analystRecommendationCellTemplate', {static: true}) analystRecommendationCellTemplate!: TemplateRef<any>;
   @ViewChild('ownershipCellTemplate', {static: true}) ownershipCellTemplate!: TemplateRef<any>;
   @ViewChild('signalCellTemplate', {static: true}) signalCellTemplate!: TemplateRef<any>;
+  @ViewChild('testedChecksCellTemplate', {static: true}) testedChecksCellTemplate!: TemplateRef<any>;
   @ViewChild('growthCellTemplate', {static: true}) growthCellTemplate!: TemplateRef<any>;
   @ViewChild('volatilityCellTemplate', {static: true}) volatilityCellTemplate!: TemplateRef<any>;
   @ViewChild('claudeViewCellTemplate', {static: true}) claudeViewCellTemplate!: TemplateRef<any>;
@@ -551,11 +630,15 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
               private store: StoreService, private snackBar: MatSnackBar, private status: PriceStatusService) {
     // "Reload prices" is in the top bar, outside this page: the bar asks through the status it shares with the page.
     this.reloads = this.status.reload$.subscribe(() => this.loadAll());
+    this.aiWatch = this.portfolioAi.state$.subscribe(state => this.onPortfolioAi(!!state.asking));
     this.syncHeldList();
     this.loadAll();
     this.loadStoredBook();
     this.loadStoredLists();
     this.loadStoredLog();
+    if (this.syncsItself) {
+      this.syncBroker();
+    }
   }
 
   /**
@@ -570,6 +653,10 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
       this.loadStoredBook();
       this.loadStoredLists();
       this.loadStoredLog();
+      this.considerAsking();
+      if (this.syncsItself) {
+        this.syncBroker();
+      }
     }
   }
 
@@ -620,11 +707,40 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
     } else {
       window.scrollTo({top: 0});
     }
+    // The Portfolio view came into sight: its AI is asked now if it was waiting for that.
+    this.considerAsking();
   }
 
   /** The top bar outlives the page: a page that is gone must not answer its "Reload prices" any more. */
   ngOnDestroy(): void {
+    this.gone = true;
+    clearTimeout(this.askTimer);
     this.reloads.unsubscribe();
+    this.aiWatch?.unsubscribe();
+  }
+
+  /**
+   * A holding bought before the year of index prices has no market to stand beside: the longer history is asked for
+   * then, once. Nothing is asked while every purchase is inside the year.
+   */
+  private askLongHistory(): void {
+    const first = firstDayOf(this.indexHistory);
+    if (this.longAsked || !first) {
+      return;
+    }
+    const older = this.book.portfolios.some(portfolio => Object.values(portfolio.positions).some(position => !!position.day && position.day < first));
+    if (!older) {
+      return;
+    }
+    this.longAsked = true;
+    this.microsoftMoneyService.getIndexHistoryLong().subscribe(series => {
+      if (series.length === 0) {
+        this.longAsked = false;   // asked again with the next reload
+        return;
+      }
+      this.indexHistoryLong = series;
+      this.refreshPositions();
+    });
   }
 
   /** Loads (or reloads) the market backdrop and every list. Lists already on screen stay visible meanwhile. */
@@ -1122,7 +1238,8 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
       const view = id === activeOf(this.book).id ? this.positions : this.plansById.get(id)?.view;
       const row = view?.rows.find(it => it.symbol === symbol);
       this.stakes.set(key, portfolio && view && row
-        ? {id, name: portfolio.name, row, budget: view.budget, cash: portfolio.cash, keep: view.reserve?.dollars} : undefined);
+        ? {id, name: portfolio.name, row, budget: view.budget, cash: portfolio.cash, keep: view.reserve?.dollars, kept: isKeptByBroker(portfolio)}
+        : undefined);
     }
     return this.stakes.get(key);
   }
@@ -1383,10 +1500,13 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   /** The holdings and the cash after the trades given, saved in one step, said in one sentence, with one Undo. */
-  private applyTrades(trades: Trade[], text: string, away: boolean, id = activeOf(this.book).id): void {
+  private applyTrades(trades: Trade[], text: string, away: boolean, id = activeOf(this.book).id,
+                      also: (portfolio: Portfolio) => Portfolio = it => it): void {
     const before = this.book;
-    let portfolio: Portfolio = this.portfolioById(id);
+    let portfolio: Portfolio = also(this.portfolioById(id));
     trades.forEach(trade => portfolio = trade.holding ? withPosition(portfolio, trade.holding) : withoutPosition(portfolio, trade.symbol));
+    // What was sold again is no longer one of the week's buys.
+    portfolio = weekBuysHeld(portfolio);
     const change = trades.reduce((sum, trade) => sum + trade.cashChange, 0);
     let cashText = portfolio.cash === undefined ? '' : ' Cash was left as it was.';
     if (change !== 0) {
@@ -1408,7 +1528,7 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
     // The button pressed in a stock's details goes with the holding it stood under, and the keyboard fell to the page
     // (a review, 2026-11-28): it is put back on the row's own button, where Esc and Enter go on from.
     const details = (document.activeElement as HTMLElement | null)?.closest('tr.detail-row');
-    this.changeWithUndo(this.withIn(id, withoutPosition(this.portfolioById(id), symbol)),
+    this.changeWithUndo(this.withIn(id, weekBuysHeld(withoutPosition(this.portfolioById(id), symbol))),
       `Removed ${symbol} from what you own${this.inName(id)}.`, this.book);
     if (details) {
       setTimeout(() => {
@@ -1442,8 +1562,115 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
     }));
   }
 
+  /** The ticks of the other portfolios "This week's buy" counts and spends from: kept with the shown portfolio. */
+  saveCountWith(ids: string[]): void {
+    const {countWith, ...rest} = this.portfolio;
+    this.updateBook(withActive(this.book, ids.length ? {...rest, countWith: ids} : rest));
+  }
+
+  /** A setting of one portfolio's part of "This week's buy" (its loss budget): kept with that portfolio. */
+  saveMoveSettings(settings: MoveSettings): void {
+    const {id, ...rest} = settings;
+    this.updateBook(withSettings(this.book, id, rest));
+  }
+
+  /** The purchases recorded from one portfolio's part of "This week's buy": saved in that portfolio, with one Undo. */
+  recordMoveTrades(recorded: { id: string, trades: Trade[] }): void {
+    const {id, trades} = recorded;
+    if (!trades.length) {
+      return;
+    }
+    // Kept as this week's buys, in the same step (one Undo): the box then neither proposes them again nor gives the
+    // loss budget again (a review, 2026-11-29). What a purchase spent is the cost it added to the holding.
+    const held = this.portfolioById(id).positions;
+    const buys: WeekBuy[] = trades.flatMap(trade => {
+      const was = held[trade.symbol];
+      const dollars = trade.holding ? Math.round((trade.holding.shares * trade.holding.price - (was ? was.shares * was.price : 0)) * 100) / 100 : 0;
+      return dollars > 0 ? [{symbol: trade.symbol, dollars, day: this.today}] : [];
+    });
+    const withBuys = (portfolio: Portfolio): Portfolio => {
+      const {weekBuys, ...rest} = portfolio;
+      const kept = [...weekBuysOn(weekBuys, this.today), ...buys];
+      return kept.length ? {...rest, weekBuys: kept} : rest;
+    };
+    const symbols = trades.map(trade => trade.symbol);
+    const text = trades.length === 1 ? trades[0].text
+      : `Recorded ${trades.length} purchases: ${symbols.slice(0, -1).join(', ')} and ${symbols[symbols.length - 1]}.`;
+    this.applyTrades(trades, text, true, id, withBuys);
+  }
+
   selectPortfolio(id: string): void {
+    // What "This week's buy" buys is the shown portfolio's: the strip of another portfolio starts without it, until
+    // the table says what it buys there.
+    if (id !== activeOf(this.book).id) {
+      this.moveShown = {buys: [], ask: NOT_ASKABLE};
+    }
     this.updateBook(selectPortfolio(this.book, id));
+    if (id === BROKER_ACCOUNT && this.syncsItself) {
+      this.syncBroker();
+    }
+  }
+
+  /**
+   * Asks the server to copy the practice account from Alpaca, and shows the copy. The server has already written it
+   * into the saved portfolios, so the page puts it into its own book and its browser copy and does NOT save the book
+   * back. Without keys, and before any copy, the answer has no portfolio and nothing changes. When Alpaca did not
+   * answer, the last copy is shown and the bar says so.
+   */
+  syncBroker(): void {
+    this.broker.sync().subscribe(answer => {
+      // What is waiting is known only when Alpaca answered: "none" from a try that failed would bring "Order…" back
+      // on a row whose order is still there.
+      if (answer.synced) {
+        this.brokerWaiting = answer.waiting;
+      }
+      this.brokerOff = !answer.synced && answer.reason === 'not-configured';
+      // Old whenever the copy could not be made, also when the app's own server did not answer and sent no copy
+      // along: what is on screen is then the copy the book already holds.
+      this.brokerStale = !answer.synced && !this.brokerOff;
+      if (answer.settings) {
+        this.brokerSettings = answer.settings;
+      }
+      if (answer.portfolio) {
+        this.brokerCopy = answer.portfolio;
+        this.book = withBrokerCopy(this.book, answer.portfolio);
+        saveBook(this.book);
+        this.showBook();
+      }
+    });
+  }
+
+  /**
+   * For the table: the broker's portfolio and the orders waiting there, while that portfolio is among the saved ones.
+   * The same object until a copy brings other orders, so the table is not worked out again on every look.
+   */
+  get brokerOfTable(): { account: string, waiting: Waiting[] } | undefined {
+    if (!this.book.portfolios.some(it => it.id === BROKER_ACCOUNT && isKeptByBroker(it))) {
+      return undefined;
+    }
+    if (this.tableBroker?.waiting !== this.brokerWaiting) {
+      this.tableBroker = {account: BROKER_ACCOUNT, waiting: this.brokerWaiting};
+    }
+    return this.tableBroker;
+  }
+
+  private tableBroker?: { account: string, waiting: Waiting[] };
+
+  /** The switch or a limit for orders at Alpaca was changed in the bar: the server keeps it and answers what is in force. */
+  changeBrokerSettings(change: Partial<BrokerSettings>): void {
+    this.broker.changeSettings(change).subscribe(kept => {
+      if (kept) {
+        this.brokerSettings = kept;
+        return;
+      }
+      // The change was not taken (the app's server did not answer, or said no). The field kept what was typed and
+      // the switch its new position, as if they were in force: they go back to what is, and that is said. The fields
+      // are taken away and drawn again, since a field keeps what was typed into it while its value has not changed.
+      const inForce = this.brokerSettings;
+      this.brokerSettings = undefined;
+      this.notice = {text: 'That change to "Orders at Alpaca" was not saved: the app did not take it. The settings are as they were.'};
+      setTimeout(() => this.brokerSettings = inForce);
+    });
   }
 
   addPortfolio(name: string): void {
@@ -1451,11 +1678,20 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   renamePortfolio(name: string): void {
+    if (isKeptByBroker(activeOf(this.book))) {
+      return;                                       // the broker's portfolio keeps its name: the server would put it back
+    }
     this.updateBook(renamePortfolio(this.book, this.book.active, name));
   }
 
   /** Removes the portfolio being shown, with a way back: it may hold positions typed in by hand. */
   removePortfolio(): void {
+    if (isKeptByBroker(activeOf(this.book))) {
+      if (!this.brokerOff) {
+        return;                                     // not while its keys are set: the server would put it back
+      }
+      this.brokerCopy = undefined;                  // the keys are gone: the owner lets it go, and it stays gone
+    }
     const name = activeOf(this.book).name;
     this.updateBook(removePortfolio(this.book, this.book.active), {text: `Removed the portfolio "${name}".`, undo: this.book});
   }
@@ -1490,7 +1726,9 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
 
   /** Applies a change to the book and saves it: to this browser at once, and to the database. */
   private updateBook(book: PortfolioBook, notice?: BookNotice): void {
-    this.book = stamped(book, new Date());
+    // Whatever book this is (an Undo's, an imported file's, one made before the last copy), the broker's portfolio in
+    // it is the last copy: the server stores it so, and the page must not show an older one meanwhile.
+    this.book = stamped(this.brokerCopy ? withBrokerCopy(book, this.brokerCopy) : book, new Date());
     saveBook(this.book);
     this.notice = notice;
     this.showBook();
@@ -1583,9 +1821,10 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
    * as far as its button needs: what that plan expects.
    */
   private refreshPositions(): void {
+    this.askLongHistory();
     const context = {
       stocks: this.stocksBySymbol, today: this.today, log: this.log,
-      indexNow: this.indexNow, indexHistory: this.indexHistory, fear: this.fear,
+      indexNow: this.indexNow, indexHistory: this.indexHistory, indexHistoryLong: this.indexHistoryLong, fear: this.fear,
     };
     const shown = planFor(this.portfolio, context);
     this.positions = shown.view;
@@ -1611,30 +1850,395 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
     // Kept for a stock's details, which show the holding of the portfolio that holds the stock, whichever is shown.
     this.plansById = new Map(plans.map(it => [it.portfolio.id, it.plan]));
     this.stakes.clear();
-    this.toDo = Object.fromEntries(plans.map(it => [it.portfolio.id, toDoVerbs(it.plan.steps)]));
+    // The plan's own BUY step stands whenever a stock marked DIP BUY is not held, whatever the cash. On a tab it said
+    // "to do: BUY" with a green dot for a portfolio that has nothing to spend, and the dot went grey once the tab was
+    // opened (the portfolio shown says what "This week's buy" buys). A tab says BUY only where there is cash to use.
+    const canBuy = (it: typeof plans[number]) => (it.portfolio.cash ?? 0) - (it.plan.view.reserve?.dollars ?? 0) >= 1;
+    this.toDo = Object.fromEntries(plans.map(it => [it.portfolio.id, toDoVerbs(it.plan.steps.filter(step => step.kind !== 'buy' || canBuy(it)))]));
+    this.planKinds = Object.fromEntries(plans.map(it => [it.portfolio.id, toDoKinds(it.plan.steps.filter(step => step.kind !== 'buy' || canBuy(it)))]));
     // The marked stocks as recommendations: sized for the portfolio being shown ("Could add"), and for every
     // portfolio where a stock's details say where it fits.
     this.recommendations = shown.recommendations;
-    this.reading = shown.reading;
-    this.additions = shown.additions;
     this.sizing = shown.sizing;
-    this.unpricedHeld = this.positions.rows.filter(row => row.view.value === undefined).length;
-    this.couldAddUnchecked = shown.unchecked;
-    this.couldAddNames = Object.fromEntries([...shown.recommendations, ...shown.additions]
-      .map(it => [it.symbol, companyName(this.stocksBySymbol.get(it.symbol))]));
-    this.couldAddFacts = Object.fromEntries([...shown.recommendations, ...shown.additions].flatMap(it => {
-      const facts = factsOf(this.stocksBySymbol.get(it.symbol));
-      return facts ? [[it.symbol, facts] as const] : [];
+    // The owner's other portfolios, valued today, for "Also count what you own in"; the portfolio shown and the ones
+    // it counts are what "This week's buy" spends from (each with its own cash, limit and loss budget).
+    // The practice account is money that is not real: no portfolio can count it, and it counts none.
+    this.moveOthers = isKeptByBroker(activeOf(this.book)) ? []
+      : plans.filter(it => it.portfolio.id !== shownId && it.plan.sizing && !isKeptByBroker(it.portfolio)).map(it => ({id: it.portfolio.id, name: it.portfolio.name}));
+    const counted = new Set(this.portfolio.countWith ?? []);
+    const moving = plans.filter(it => it.portfolio.id === shownId || counted.has(it.portfolio.id))
+      .sort((a, b) => (a.portfolio.id === shownId ? 0 : 1) - (b.portfolio.id === shownId ? 0 : 1));
+    this.movePortfolios = moving.map(it => ({
+      id: it.portfolio.id, name: it.portfolio.name, cash: it.portfolio.cash, keep: it.plan.view.reserve?.dollars ?? null,
+      ...(it.portfolio.planBudgetPercent !== undefined ? {budgetPercent: it.portfolio.planBudgetPercent} : {}),
+      ...(it.plan.sizing ? {sizing: it.plan.sizing} : {}),
+      // Orders at the broker are whole shares, so its portfolio is sized in whole shares.
+      ...(isKeptByBroker(it.portfolio) ? {wholeShares: true} : {}),
+      ...boughtThisWeekOf(it.portfolio, this.today),
+      recommendations: it.plan.recommendations,
     }));
-    this.couldAddCases = Object.fromEntries([...shown.recommendations, ...shown.additions].flatMap(it => {
-      const found = caseOf(this.stocksBySymbol.get(it.symbol), {log: this.log, today: this.today});
-      return found ? [[it.symbol, found] as const] : [];
+    this.movePositions = Object.fromEntries(moving.map(it => [it.portfolio.id, it.portfolio.positions]));
+    const moveSymbols = new Set(moving.flatMap(it => [
+      ...it.plan.recommendations.map(r => r.symbol), ...(it.plan.sizing?.holdings ?? []).filter(h => h.cases).map(h => h.symbol),
+    ]));
+    this.moveCases = Object.fromEntries([...moveSymbols].flatMap(symbol => {
+      const found = caseOf(this.stocksBySymbol.get(symbol), {log: this.log, today: this.today});
+      return found ? [[symbol, found] as const] : [];
     }));
-    this.couldAddPrices = Object.fromEntries([...shown.recommendations, ...shown.additions].flatMap(it => {
-      const price = this.stocksBySymbol.get(it.symbol)?.quote?.price;
-      return isNum(price) && price > 0 ? [[it.symbol, price] as const] : [];
-    }));
+    this.moveNames = Object.fromEntries([...moveSymbols].map(symbol => [symbol, companyName(this.stocksBySymbol.get(symbol))]));
+    this.tableNames = {...this.moveNames, ...Object.fromEntries(this.positions.rows.map(row => [row.symbol, companyName(this.stocksBySymbol.get(row.symbol))]))};
+    this.moveUnchecked = shown.unchecked;
     this.newlyMarked = new Set(this.opportunities.filter(it => it.isNew).map(it => it.symbol));
+    this.refreshHead();
+    this.refreshAsk();
+  }
+
+  /**
+   * "This week's buy" says what it buys in the shown portfolio: the head draws the portfolio after it. Taken in after
+   * this round of the page's own checking, because the head stands above the box that says it.
+   */
+  onMoveShown(shown: MoveShown): void {
+    if (JSON.stringify(shown) === JSON.stringify(this.moveShown)) {
+      return;
+    }
+    Promise.resolve().then(() => {
+      this.moveShown = shown;
+      this.refreshHead();
+      this.refreshAsk();
+    });
+  }
+
+  /** What the bar's one button asks now: the buy's AI, the AI on the holdings, or both. */
+  private refreshAsk(): void {
+    const id = activeOf(this.book).id;
+    const holds = this.positions.rows.length > 0;
+    const stands: AskState = {
+      can: holds && this.portfolioAi.canAsk(id), busy: this.standsBusy || !!this.run?.thenMove,
+      why: holds ? '' : 'this portfolio holds nothing',
+    };
+    this.ask = oneAsk(this.moveShown.ask, stands, this.asksItself);
+    this.considerAsking();
+  }
+
+  /**
+   * "Ask the AI": the holdings first (under a minute), then the buy (minutes). One after the other, because the
+   * reader on this computer answers one question at a time. `only` and `itself`: the page asking by itself asks what
+   * is out of date and no more; a click asks whatever can be asked.
+   */
+  askTheAi(only?: { stands: boolean, move: boolean }, itself?: AskedItself): void {
+    const move = this.ask.move && (only?.move ?? true), stands = this.ask.stands && (only?.stands ?? true);
+    const run: AskRun = {portfolio: activeOf(this.book).id, thenMove: stands && move, taken: false, ...(itself ? {itself} : {})};
+    if (stands) {
+      this.run = run;
+      this.standsBusy = true;
+      // Not taken: the AI is busy with another question, is not set up here, or the question was refused.
+      const notTaken = (step: string) => {
+        this.standsBusy = false;
+        if (this.run === run) {
+          this.run = undefined;
+        }
+        if (run.thenMove && step === 'failed') {
+          this.askMove(run);
+        }
+        this.refreshAsk();
+      };
+      this.portfolioAi.askAbout(run.portfolio).subscribe({
+        next: step => {
+          this.toldItself(run, 'stands', step);
+          if (step === 'asking') {
+            run.taken = true;   // `onPortfolioAi` follows it from here, and asks about the buy once it has answered
+          } else {
+            notTaken(step);
+          }
+        },
+        // What is sent could not be put together (the prices of the day failed to load): the button is free again.
+        error: () => notTaken('not-asked'),
+      });
+    } else if (move) {
+      this.askMove(run);
+    }
+    this.refreshAsk();
+  }
+
+  /**
+   * The buy's AI, about the portfolio the question was started for: another portfolio shown by now is not asked in
+   * its place. By a click it is asked at once; by itself the table first looks at what the server keeps for this buy
+   * (another window may have asked meanwhile), and asks only when there is no answer and none under way.
+   */
+  private askMove(run: AskRun): void {
+    const shown = activeOf(this.book).id === run.portfolio ? this.buyMove : undefined;
+    if (!run.itself) {
+      shown?.askAi();
+    } else if (shown) {
+      shown.askUnlessAnswered(run.itself.fingerprint, step => this.toldItself(run, 'move', step));
+    } else {
+      this.toldItself(run, 'move', 'gone');
+    }
+  }
+
+  /** The AI on the holdings started or stopped answering: the button follows, and the buy's AI is asked once it is free. */
+  private onPortfolioAi(asking: boolean): void {
+    const was = this.standsBusy;
+    this.standsBusy = asking;
+    const run = this.run;
+    if (was && !asking && run?.taken) {
+      this.run = undefined;
+      if (run.thenMove) {
+        this.askMove(run);
+      }
+    }
+    this.refreshHead();
+    this.refreshAsk();
+  }
+
+  // ---- the page asks by itself ----
+
+  /** Looks, a few seconds after the last change, whether the view's AI should be asked without a click. */
+  private considerAsking(): void {
+    if (!this.asksItself || this.gone) {
+      return;
+    }
+    clearTimeout(this.askTimer);
+    this.askTimer = setTimeout(() => this.askByItself(), SETTLE_MS);
+  }
+
+  /** Which reading of what is held, and which buy, the page would ask about now. */
+  private wantedNow(): { stands?: string, move?: string } {
+    const id = activeOf(this.book).id;
+    // The stocks the AI would be told of: the ones with a price whose figures the page has, as many as the server
+    // takes. A reading of exactly these is of what is held now (a stock without a price never is in a reading).
+    const held = this.positions.rows.filter(row => row.view.value !== undefined && row.view.value > 0 && this.stocksBySymbol.has(row.symbol))
+      .map(row => row.symbol).slice(0, MOST_HOLDINGS);
+    const plans = holdingPlans(this.plan);
+    const reading = newestReading(this.portfolioAi.state$.value, id);
+    const stands = standsKeyOf({
+      portfolio: id, today: this.today, held, steps: stepsAskedOf(held, symbol => planSent(plans.get(symbol))),
+      ...(reading ? {reading, readingDay: localDay(new Date(reading.asked))} : {}),
+    });
+    const move = moveKeyOf(id, this.moveShown.askKey);
+    return {...(stands ? {stands} : {}), ...(move ? {move} : {})};
+  }
+
+  /** What `autoAskOf` says of the page as it is now, with the keys of what is wanted. */
+  private askableNow(): { now: { stands: boolean, move: boolean }, wanted: { stands?: string, move?: string }, id: string, storage: Storage | undefined } {
+    const id = activeOf(this.book).id;
+    const wanted = this.wantedNow();
+    const storage = typeof localStorage === 'undefined' ? undefined : localStorage;
+    const now = autoAskOf({
+      on: this.asksItself, inSight: this.shows === 'portfolio' && document.visibilityState === 'visible',
+      ready: !this.working && !this.planTrouble && !this.noPrices, ask: this.ask, portfolio: id,
+      ...(wanted.stands ? {standsKey: wanted.stands} : {}), ...(wanted.move ? {moveKey: wanted.move} : {}),
+      tried: this.askedItself, counts: loadCounts(storage), today: this.today,
+    });
+    return {now, wanted, id, storage};
+  }
+
+  private askByItself(): void {
+    if (this.gone) {
+      return;
+    }
+    const first = this.askableNow().now;
+    if (!first.stands && !first.move) {
+      return;
+    }
+    // What the server keeps may be newer than what this window knows (another window asked meanwhile): looked at
+    // again first, and what is still wanted after that is asked.
+    this.portfolioAi.refresh().subscribe(() => {
+      if (this.gone) {
+        return;
+      }
+      const {now, wanted, id, storage} = this.askableNow();
+      if (!now.stands && !now.move) {
+        return;
+      }
+      if (now.stands) {
+        this.askedItself.add(wanted.stands!);
+      }
+      if (now.move) {
+        this.askedItself.add(wanted.move!);
+      }
+      this.askTheAi(now, {
+        ...(now.stands ? {stands: wanted.stands!} : {}),
+        ...(now.move ? {move: wanted.move!, fingerprint: this.moveShown.askKey!} : {}),
+        storage,
+      });
+    });
+  }
+
+  /**
+   * How a question the page asked by itself went. One that went out counts toward the day's few. One the AI was too
+   * busy for is asked again once it may be free, a few times at most; one that was never asked (the answer was there
+   * already, the buy or the portfolio shown is another by now) is not counted, and may be asked in its turn.
+   */
+  private toldItself(run: AskRun, kind: AutoKind, step: string): void {
+    const itself = run.itself;
+    const key = kind === 'stands' ? itself?.stands : itself?.move;
+    if (!itself || !key) {
+      return;
+    }
+    // The buy that waited for the holdings' answer is not asked when that question was not taken: it waits with it.
+    const waiting = kind === 'stands' && run.thenMove && step !== 'asking' && step !== 'failed' ? itself.move : undefined;
+    if (step === 'asking') {
+      saveCounts(itself.storage, counted(loadCounts(itself.storage), this.today, kind, run.portfolio));
+    } else if (step === 'busy') {
+      const looks = (this.busyLooks.get(key) ?? 0) + 1;
+      this.busyLooks.set(key, looks);
+      if (looks <= MOST_BUSY_RETRIES) {
+        setTimeout(() => {
+          this.askedItself.delete(key);
+          if (waiting) {
+            this.askedItself.delete(waiting);
+          }
+          this.considerAsking();
+        }, BUSY_RETRY_MS);
+      }
+    } else if (step === 'gone') {
+      this.askedItself.delete(key);
+    } else if (waiting) {
+      this.askedItself.delete(waiting);
+    }
+  }
+
+  /** "Close these details" under a row of the Portfolio view's table. */
+  closeInTable(stock: Stock): void {
+    this.buyMove?.closeRow(this.symbolOf(stock));
+  }
+
+  /** The plan's lines by where the view places them: what the settings lack, the steps about holdings, the notes on buying. */
+  readonly barSteps: StepKind[] = ['news', 'setup'];
+  /**
+   * Over the table, of the steps about holdings: the two no row can say (a stock without a price; the price of a sell
+   * order at the level set). SELL SOME, YOUR CALL and YOUR LEVEL are said in each stock's own row of the table.
+   */
+  readonly ownSteps: StepKind[] = ['missing', 'order'];
+  /** The steps about holdings that the head of the box counts when they ask for something. */
+  private readonly holdingSteps: StepKind[] = ['missing', 'trim', 'review', 'level', 'order'];
+  readonly buySteps: StepKind[] = ['reserve', 'timing', 'spread'];
+
+  /**
+   * What there is to do in the box of the portfolio shown, named once at its top: the plan's steps about holdings that
+   * ask for something, each with how many stocks, then how many stocks "This week's buy" buys here. The steps
+   * themselves are the lines and rows under it. "Nothing to do today" when there is none.
+   */
+  get toDoParts(): { verb: string, kind: string, count: string, elsewhere?: boolean }[] {
+    if (this.working || this.planTrouble) {
+      return [];
+    }
+    const stocks = (n: number) => `${n} ${n === 1 ? 'stock' : 'stocks'}`;
+    const parts = this.plan.filter(step => asks(step) && this.holdingSteps.includes(step.kind))
+      .map(step => ({verb: step.verb, kind: step.kind as string, count: stocks(step.items.length)}));
+    const buys = this.moveShown.buys.length;
+    // What the buy buys in the other portfolios counted is in the table too, so it is named here: "Nothing to do
+    // today" stood over five stocks to buy in another portfolio.
+    const elsewhere = (this.moveShown.elsewhere ?? []).map(it => ({verb: 'BUY', kind: 'buy', count: `${stocks(it.count)} in ${it.name}`, elsewhere: true}));
+    return [...parts, ...(buys > 0 ? [{verb: 'BUY', kind: 'buy', count: stocks(buys)}] : []), ...elsewhere];
+  }
+
+  /**
+   * The heading of the strip: whatever else the plan asks of the portfolio shown (a limit to set, cash to hold
+   * back), then `toDoParts`. It is what the tab says, in the tab's order: "Nothing to do today" stood over an amber
+   * dot and a line that asked for the limit (an audit, 2026-12-01).
+   */
+  get leadParts(): { verb: string, kind: string, count: string, elsewhere?: boolean }[] {
+    const parts = this.toDoParts;
+    if (this.working || this.planTrouble) {
+      return parts;
+    }
+    const lead = parts.filter(part => !part.elsewhere);
+    const also = this.plan.filter(step => asks(step) && step.kind !== 'buy' && !lead.some(part => part.kind === step.kind))
+      .map(step => ({verb: step.verb, kind: step.kind as string, count: ''}));
+    return [...also, ...parts];
+  }
+
+  readonly byVerb = (_: number, part: { verb: string, count: string }) => `${part.verb} ${part.count}`;
+
+  /**
+   * What each portfolio's tab says: the kinds of what its plan asks for (its dots) and the same in words (at the
+   * pointer). For the portfolio shown it is the line "To do" itself, with whatever else its plan asks (a setting,
+   * say), so the tab and that line never disagree: the line counts what "This week's buy" buys here, not the plan's
+   * own BUY step. Nothing while the plans are being worked out. The same object while nothing changed.
+   */
+  get tabsToDo(): Record<string, { kinds: string[], says: string }> {
+    if (this.working || this.planTrouble) {
+      return this.noTabs;
+    }
+    const says = (words: string[]) => words.length > 0 ? `to do: ${words.join(', ')}` : 'nothing to do today';
+    const tabs = Object.fromEntries(Object.keys(this.toDo).map(id => [id, {kinds: this.planKinds[id] ?? [], says: says(this.toDo[id])}]));
+    const lead = this.toDoParts.filter(part => !part.elsewhere);
+    const also = this.plan.filter(step => asks(step) && step.kind !== 'buy' && !lead.some(part => part.kind === step.kind));
+    tabs[this.shownId] = {
+      kinds: [...new Set([...also.map(step => step.kind as string), ...lead.map(part => part.kind)])],
+      says: says([...also.map(step => step.verb), ...lead.map(part => `${part.verb} ${part.count}`)]),
+    };
+    const written = JSON.stringify(tabs);
+    if (written !== this.tabsWritten) {
+      this.tabsWritten = written;
+      this.tabsKept = tabs;
+    }
+    return this.tabsKept;
+  }
+
+  private readonly noTabs: Record<string, { kinds: string[], says: string }> = {};
+  private tabsWritten = '';
+  private tabsKept: Record<string, { kinds: string[], says: string }> = {};
+
+  /** The loss budget for this purchase of the portfolio shown, as the bar's field shows it. */
+  get shownBudgetPercent(): number | undefined {
+    const shown = this.movePortfolios[0];
+    return shown?.sizing ? shown.budgetPercent ?? DEFAULT_BUDGET_PERCENT : undefined;
+  }
+
+  /** The head: the shown portfolio as it is and after what the plan says to sell down and the move buys, with its risks. */
+  private refreshHead(): void {
+    const sizing = this.sizing;
+    this.headAi = this.aiConcluded();
+    if (!sizing) {
+      this.head = undefined;
+      return;
+    }
+    const held = this.positions.rows.map(row => row.symbol);
+    const resultsIn: Record<string, number | undefined> = {};
+    const beyondTests: string[] = [];
+    held.forEach(symbol => {
+      const stock = this.stocksBySymbol.get(symbol);
+      resultsIn[symbol] = stock ? daysUntilEarnings(stock) : undefined;
+      if (caseOf(stock, {log: this.log, today: this.today})?.beyondTests) {
+        beyondTests.push(symbol);
+      }
+    });
+    this.head = headOf({
+      holdings: sizing.holdings, cash: this.portfolio.cash ?? 0, limitPercent: sizing.limitPercent,
+      ...(this.portfolio.broker?.setAside ? {aside: this.portfolio.broker.setAside} : {}),
+      buys: this.moveShown.buys, ...(this.moveShown.budget !== undefined ? {budget: this.moveShown.budget} : {}),
+      ...(this.moveShown.bad !== undefined ? {bad: this.moveShown.bad} : {}), tied: this.tied,
+      ...(this.positions.rows.some(row => row.view.value === undefined) ? {unpriced: true} : {}),
+      notes: notesOf({steps: this.plan, held, resultsIn, beyondTests}),
+    });
+  }
+
+  /**
+   * What the view's AI concluded, for the head: of what is held (while that reading is of the stocks held now), then of
+   * this week's buy, or where that question stands.
+   */
+  private aiConcluded(): HeadAi | undefined {
+    const reading = newestReading(this.portfolioAi.state$.value, activeOf(this.book).id);
+    const stands = reading && !readingIsOld(reading, this.positions.rows.map(row => row.symbol)) ? reading.stands.why : '';
+    const move = this.moveShown.ai;
+    if (!stands) {
+      return move;
+    }
+    return {
+      text: [stands, move?.text].filter(Boolean).join(' '), ...(move?.asked ? {asked: move.asked} : {}),
+      sources: [...(move?.sources ?? []), ...reading!.sources].slice(0, 4),
+    };
+  }
+
+  /** A chip of the head was chosen: its stock's row in the view's table comes into view with the keyboard on it. */
+  jumpToStock(symbol: string): void {
+    const found = document.querySelector<HTMLElement>(`app-portfolio-table button.toggle[data-symbol="${symbol}"]`);
+    const calm = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    found?.scrollIntoView({behavior: calm ? 'auto' : 'smooth', block: 'center'});
+    found?.focus({preventScroll: true});
   }
 
   /** The name of the portfolio being shown. */
@@ -1661,9 +2265,9 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
     this.bringIntoView(document.getElementById('plan-evidence'));
   }
 
-  /** Brings the "Could add" box into view: the plan's BUY line points to it, and in a laptop window it is far down. */
-  showCouldAdd(): void {
-    this.bringIntoView(document.getElementById('could-add'));
+  /** Brings "This week's buy" into view: the plan's BUY line names it beside "Could add". */
+  showBuyMove(): void {
+    this.bringIntoView(document.getElementById('buy-move'));
   }
 
   /** Scrolls a box of the page to the top of the window (without the motion, for who asked for none) and puts the keyboard there. */
@@ -1976,6 +2580,15 @@ export class WatchlistTableComponent implements OnInit, OnChanges, OnDestroy {
         sortStart: 'asc',
       },
       {
+        // The investor checks that passed their tests, on DIP BUY rows only (tested-checks.ts). After Claude's view,
+        // which the owner put right beside the mark; a tested fact of its own, and with no sortValue: the owner's story says nothing is ranked by them.
+        columnName: 'testedChecks',
+        columnDisplayName: TESTED_CHECKS_COLUMN,
+        columnTooltip: TESTED_CHECKS_HELP,
+        template: this.testedChecksCellTemplate,
+        templateData: (it: Stock) => ({checks: testedChecksOf(it, signalFor(it))}),
+      },
+      {
         columnName: 'price',
         columnDisplayName: 'Price',
         columnTooltip: 'The price of one share in US dollars, as of the time the bar at the top of the page says.',
@@ -2270,13 +2883,19 @@ function indexLineOf(market: MarketSnapshot): string {
   return below < 0.5 ? 'at its high' : `${below.toFixed(1)}% below its high`;
 }
 
+/** What a portfolio bought this week from "This week's buy", as the box takes it; nothing when it bought nothing. */
+function boughtThisWeekOf(portfolio: Portfolio, today: string): { boughtThisWeek?: { symbol: string, dollars: number }[] } {
+  const buys = weekBuysOn(portfolio.weekBuys, today);
+  return buys.length ? {boughtThisWeek: buys.map(b => ({symbol: b.symbol, dollars: b.dollars}))} : {};
+}
+
 /** The live record as "Dip candidates" shows it: a name, its figures, and the sentence at the pointer. */
 export type TrackFigure = { label: string, value: string, tip: string };
 
 /**
  * The record as a figure with its name: "Flagged since Nov 26, 2026 · 18 DIP BUYs · first check Dec 24". It was a
  * sentence of 22 words around those figures (a review of the page's words, 2026-11-28); the sentence (`trackText`) is
- * at the pointer. From the first check on, the typical one and the market's, under the tested strip's names.
+ * at the pointer. From the first check on, how many are up and the market's move.
  */
 export function trackFigure(log: SnapshotLog, today: string): TrackFigure | undefined {
   const record = trackRecord(log, today);
@@ -2294,7 +2913,7 @@ export function trackFigure(log: SnapshotLog, today: string): TrackFigure | unde
     return {label: `Flagged since ${since}`, value: `${flagged} · first check ${shortDay(firstCheck)}`, tip};
   }
   const market = record.typicalSpyReturn === undefined ? '' : ` · market ${signedPercent(record.typicalSpyReturn)}`;
-  return {label: `Flagged since ${since}`, value: `${flagged} · typical ${signedPercent(record.typicalReturn)}${market}`, tip};
+  return {label: `Flagged since ${since}`, value: `${flagged} · ${record.up} of ${record.counted} up${market}`, tip};
 }
 
 export function trackText(log: SnapshotLog, today: string): string {
@@ -2315,12 +2934,12 @@ export function trackText(log: SnapshotLog, today: string): string {
     return `Since ${since} this page has flagged ${flagged}. Too early to tell how ${one ? 'it' : 'they'} did: ` +
       `${one ? 'it' : 'the first'} can be checked from ${shortDay(firstCheck)}.`;
   }
-  // The middle one, as everywhere the page says how such stocks did ("the typical one"): an average of twenty is
-  // ruled by one stock whose first recorded price was wrong.
+  // How many are up: the owner (2026-11-29) found "the typical one" made no sense, and an average of twenty, or its
+  // worst and best, is ruled by one stock whose first recorded price was wrong. The market's is its middle move.
   const index = record.typicalSpyReturn === undefined ? ''
-    : `, against ${signedPercent(record.typicalSpyReturn)} for the market over the same days`;
-  return `Since ${since} this page has flagged ${flagged}: the typical one is ${signedPercent(record.typicalReturn)} so far${index}. ` +
-    'Recorded day by day, not worked out from past prices.';
+    : `; the market moved ${signedPercent(record.typicalSpyReturn)} over the same days`;
+  return `Since ${since} this page has flagged ${flagged}: ${record.up} of ${record.counted} ${record.counted === 1 ? 'is' : 'are'} up so ` +
+    `far${index}. Recorded day by day, not worked out from past prices.`;
 }
 
 /**

@@ -71,7 +71,9 @@ beforeEach(() => {
   storage = createMemoryStorage({watchlists: LISTS});
 });
 
-const run = (options = {}) => recordDay({storage, now: NOW, log: quiet, retryDelayMs: 0, ...provider(), ...options});
+// The weekly broad list (broad.js) is left empty here, so that what a test counts is the day's own requests; the
+// tests of the broad reading name their own list.
+const run = (options = {}) => recordDay({storage, now: NOW, log: quiet, retryDelayMs: 0, broadSymbols: [], ...provider(), ...options});
 
 test('needs a storage to work on', async () => {
   await assert.rejects(() => recordDay({now: NOW, log: quiet}), /recordDay needs a storage/);
@@ -193,4 +195,49 @@ test('loads the app\'s verdict code without loading Angular', () => {
   const loaded = Object.keys(require.cache).map(file => file.replace(/\\/g, '/'));
   assert.ok(loaded.some(file => file.endsWith('src/app/watchlist/signal.ts')), 'the verdict comes from the app');
   assert.deepEqual(loaded.filter(file => file.includes('@angular') || file.includes('microsoft-money.service')), []);
+});
+
+test('after a day is recorded, records the week\'s shadow purchase under keys of its own', async () => {
+  const result = await run();
+  assert.equal(result.ok, true);
+  const status = await readJson('shadow-status');
+  assert.equal(status.ok, true);
+  assert.equal(status.day, DAY);
+  const books = await readJson('shadow-books');
+  assert.ok(books.batches.some(b => b.book === 'reference' && b.rule === 'buy-plan'), 'the Buy plan of the made-up $10,000');
+  assert.ok(books.batches.some(b => b.book === 'reference' && b.rule === 'market'), 'the market fund beside it');
+  assert.equal((await readJson('log')).shadow, undefined);
+});
+
+test('the shadow purchase runs the Buy plan engine without loading Angular', async () => {
+  await run();
+  const loaded = Object.keys(require.cache).map(file => file.replace(/\\/g, '/'));
+  assert.ok(loaded.some(file => file.endsWith('src/app/watchlist/buy-plan/buy-plan.ts')), 'the plan comes from the app');
+  assert.deepEqual(loaded.filter(file => file.includes('@angular') || file.includes('microsoft-money.service')), []);
+});
+
+test('after a day is recorded, reads the broad list of the week the same way, under keys of its own', async () => {
+  const result = await run({broadSymbols: ['NVDA', 'COHR']});
+  assert.equal(result.ok, true);
+  const broad = await readJson(`broad-log-${DAY.slice(0, 4)}`);
+  assert.deepEqual(Object.keys(broad.days), [DAY]);
+  assert.deepEqual(Object.keys(broad.days[DAY].s).sort(), ['COHR', 'NVDA']);
+  assert.equal(broad.days[DAY].spy, 660.1, 'with the market, as the daily log has it');
+  assert.deepEqual(broad.days[DAY].s.NVDA, (await readJson('log')).days[DAY].s.NVDA, 'each stock read as the daily log reads it');
+  assert.deepEqual(await readJson('broad-status'), {ranAt: NOW.toISOString(), ok: true, day: DAY, recorded: 2, missing: []});
+  assert.equal((await readJson('log')).days[DAY].s.COHR, undefined, 'the daily log keeps to your lists');
+  assert.equal((await readJson('shadow-status')).ok, true, 'and the shadow books are recorded as before');
+});
+
+test('a broad reading that fails leaves the day recorded', async () => {
+  const result = await run({broadSymbols: ['ZZZQ']});
+  assert.equal(result.ok, true);
+  assert.equal((await readJson('recorder-status')).ok, true);
+  assert.equal((await readJson('broad-status')).ok, false);
+  assert.equal(await readJson(`broad-log-${DAY.slice(0, 4)}`), null);
+});
+
+test('a dry run reads no broad list', async () => {
+  await run({dryRun: true, broadSymbols: ['NVDA']});
+  assert.equal(await readJson('broad-status'), null);
 });

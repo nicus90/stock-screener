@@ -11,14 +11,22 @@
  *   BACKUP_DIR   where the daily copies are kept and put back from (none: no copies, nothing put back)
  *   READER_SOCKET  the socket file of the reader (Claude Code's own container), for the "Read it for me" helper;
  *                  not set: the page is told Claude Code is not there
+ *   ALPACA_KEY_ID, ALPACA_SECRET_KEY  the keys of an Alpaca paper account, for paper trading there (tools/broker)
  */
 const path = require('node:path');
 const {createMongoStorage} = require('../store/storage-mongo');
 const {startDaily} = require('../recorder/daily');
+const {recordDay} = require('../recorder/record-day');
 const {readerRoutes} = require('../claude/reader-routes');
 const {readerClient, askAtMostEvery} = require('../claude/reader-client');
 const {viewRoutes} = require('../claude/view-routes');
 const {portfolioRoutes} = require('../claude/portfolio-routes');
+const {buyPlanRoutes} = require('../claude/buy-plan-routes');
+const {buyMoveRoutes} = require('../claude/buy-move-routes');
+const {brokerRoutes} = require('../broker/broker-routes');
+const {simBroker} = require('../broker/sim-broker');
+const {alpacaBroker} = require('../broker/alpaca-broker');
+const {brokerSyncRoutes, syncBroker} = require('../broker/broker-sync-routes');
 const {createAppServer, connectWithRetry, putBackThenListen} = require('./server');
 
 async function main() {
@@ -54,8 +62,28 @@ async function main() {
       available: askAtMostEvery(asker.available, 60_000),
     }
     : {storage, available: () => false, stands: async () => ({ok: false, reason: 'not-installed'}), mix: async () => ({ok: false, reason: 'not-installed'})});
+  // The AI's review of the Buy plan, given the five minutes its recipe has and a little more for the way.
+  const buyPlan = buyPlanRoutes(asker
+    ? {
+      storage, review: readerClient({socketPath: READER_SOCKET, recipe: 'buy-plan-review', timeoutMs: 330_000}).run,
+      available: askAtMostEvery(asker.available, 60_000),
+    }
+    : {storage, available: () => false, review: async () => ({ok: false, reason: 'not-installed'})});
+  // The AI's buy move across the portfolios counted, given the seven minutes its recipe has and a little more for the way.
+  const buyMove = buyMoveRoutes(asker
+    ? {
+      storage, ask: readerClient({socketPath: READER_SOCKET, recipe: 'buy-move', timeoutMs: 450_000}).run,
+      available: askAtMostEvery(asker.available, 60_000),
+    }
+    : {storage, available: () => false, ask: async () => ({ok: false, reason: 'not-installed'})});
+  // Trading: the simulator inside the app, and Alpaca's paper account when its keys are set.
+  const alpaca = alpacaBroker();
+  const broker = brokerRoutes({storage, brokers: {sim: simBroker({storage}), 'alpaca-paper': alpaca}});
+  // The practice account at Alpaca as one of the saved portfolios: copied on request, and put back over every save of
+  // the book. First of the routes: it answers one address under /broker and one save ahead of the store.
+  const brokerSync = brokerSyncRoutes({storage, broker: alpaca});
   const server = createAppServer({
-    storage, distDir, providerRoutes: require('../../proxy.conf.json'), routes: [views, portfolio, reader],
+    storage, distDir, providerRoutes: require('../../proxy.conf.json'), routes: [brokerSync, broker, views, portfolio, buyPlan, buyMove, reader],
   });
   try {
     await putBackThenListen({storage, backupDir: BACKUP_DIR || undefined, server, port: Number(PORT), host: HOST, log: console.log});
@@ -65,7 +93,11 @@ async function main() {
     process.exit(1);
   }
   console.log(`Listening on ${HOST}:${PORT}`);
-  const daily = startDaily({storage, backupDir: BACKUP_DIR || undefined, log: console.log});
+  // The day's record sees the practice account as Alpaca has it: copied first; a copy that fails does not stop the record.
+  const daily = startDaily({
+    storage, backupDir: BACKUP_DIR || undefined, log: console.log,
+    record: args => syncBroker({storage, broker: alpaca}).catch(() => {}).then(() => recordDay(args)),
+  });
 
   const stop = () => {
     daily.stop();

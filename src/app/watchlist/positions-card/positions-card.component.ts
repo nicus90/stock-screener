@@ -1,5 +1,5 @@
-import {Component, ElementRef, EventEmitter, Input, OnDestroy, OnInit, Optional, Output, ViewChild} from "@angular/core";
-import {Subscription} from "rxjs";
+import {Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, OnDestroy, OnInit, Optional, Output, ViewChild} from "@angular/core";
+import {map, Observable, Subscription} from "rxjs";
 import {Stock} from "../../api/microsoft-money.service";
 import {NgForOf, NgIf, NgTemplateOutlet} from "@angular/common";
 import {FormsModule} from "@angular/forms";
@@ -9,12 +9,17 @@ import {MatCardModule} from "@angular/material/card";
 import {MatIconModule} from "@angular/material/icon";
 import {MatTooltipModule} from "@angular/material/tooltip";
 import {Portfolio} from "../positions";
-import {NamedPortfolio, PortfolioBook} from "../portfolio-book";
+import {BROKER_ACCOUNT, isKeptByBroker, NamedPortfolio, PortfolioBook} from "../portfolio-book";
+import {BrokerSettings} from "../broker/broker.service";
+import {BrokerSettingsComponent} from "../broker/broker-settings.component";
+import {asOfText} from "../broker/as-of";
 import {PortfolioView, PositionRow} from "../portfolio-view";
 import {asks, HoldingPlan, holdingPlans, PlanStep, saidInRows, StepKind} from "../plan";
 import {CASES_CARD_NOTE, CASES_LIMIT, EVIDENCE, severalCardNote, takeProfitBrief, takeProfitFigures, takeProfitOffer} from "../evidence";
 import {CASH_LABEL, DEFAULT_LIMIT_PERCENT, KEEP_OUT_LABEL, LIMIT_LABEL, NO_GAP_UNDER, OWN_TABLE, PLAN_BOX, TAKE_PROFIT_LABEL} from "../sizing";
-import {COULD_ADD, Fact, LOSING_MONEY_TIP} from "../recommendations";
+import {Fact, LOSING_MONEY_TIP, sizingFor, toSell} from "../recommendations";
+import {oneBetOf} from "../concentration";
+import {planSent, portfolioAsked, StandsRequest} from "../portfolio-ai";
 import {money, shareCount, shareText, signedMoney, signedPercent, signedWholeMoney} from "../format";
 import {againstMarket, againstMarketFacts, againstMarketLines} from "../market-compare";
 import {DEFAULT_SORT, positionKey, readsFromTheTop, RowSort, SortColumn, sortedRows} from "../position-sort";
@@ -29,9 +34,11 @@ import {againstCell, CASE_COLUMNS, CASE_HELP, caseOf, StockCase} from "../case-a
 import {loadLog} from "../snapshot-log";
 import {localDay} from "../claude-view";
 import {AiStep, PortfolioAiService} from "../portfolio-ai.service";
+import {MOVE_TITLE} from "../buy-move/move-view";
+import {OneAsk} from "../one-ask";
 import {
-  aiFailureText, askedOn, aiWaiting, ASK_STANDS, ASK_STANDS_TIP, ASKING_STANDS, newestReading, NO_AI_STATE, NOT_TESTED,
-  oldReadingNote, PortfolioAiState, Reading, STANDS_TITLE, standsFacts,
+  AI_COLUMN, AiCell, aiFailureText, askedOn, aiWaiting, ASK_STANDS, ASK_STANDS_TIP, ASKING_STANDS, HELD_COLUMN_HELP, heldCellOf, heldRank,
+  heldTally, newestReading, NO_AI_STATE, NOT_TESTED, oldReadingNote, PortfolioAiState, Reading, readingIsOld, STANDS_TITLE, standsFacts,
 } from "../portfolio-ai";
 
 /**
@@ -48,8 +55,15 @@ export type SavedIn = 'checking' | 'database' | 'memory' | 'browser';
 export type BookNotice = { text: string, undo?: PortfolioBook };
 /** A word of the "Plan" column with the plan's sentence for it. */
 export type PlanWord = { kind: StepKind, verb: string, text: string };
-/** A column the rows of "What you own" can follow: the plan's, the group's, and the two of a stock's case. */
-export type OwnColumn = SortColumn | 'group' | 'swings' | 'against';
+/** A column the rows of "What you own" can follow: the plan's, the group's, the two of a stock's case, and the AI's word. */
+export type OwnColumn = SortColumn | 'group' | 'swings' | 'against' | 'ai';
+/**
+ * A figure beside "What you own": with the colour of a gain or a loss where it is a result, and the swatch of its
+ * part of the split bar where it is one of the two parts (the stocks, the cash).
+ */
+export type OwnFact = Fact & { tone?: string, swatch?: 'stocks' | 'cash' };
+/** Columns that are said once over the table when every row says the same in them. */
+type SameColumn = 'group' | 'held' | 'market';
 
 /**
  * The first box on the page, "Your plan today": everything about the portfolio being shown, read top to bottom.
@@ -65,18 +79,20 @@ export type OwnColumn = SortColumn | 'group' | 'swings' | 'against';
  */
 /** From this share of the portfolio a limit reads like dollars typed into the field: the box says what it comes to. */
 export const WIDE_LIMIT = 25;
+/** What "Market since" is: in its heading, and where the line over the table says it once for every stock. */
+export const MARKET_SINCE_HELP = 'What the market (the S&P 500, an index of 500 large US companies) did since you bought.';
 
 @Component({
   selector: "app-positions-card",
   standalone: true,
   imports: [
     NgIf, NgForOf, NgTemplateOutlet, FormsModule, MatButtonModule, MatButtonToggleModule, MatCardModule, MatIconModule, MatTooltipModule,
-    TipOnFocusDirective, SaysComponent, FocusWhenShownDirective, AboutComponent, OrderPlaceComponent,
+    TipOnFocusDirective, SaysComponent, FocusWhenShownDirective, AboutComponent, OrderPlaceComponent, BrokerSettingsComponent,
   ],
   templateUrl: "./positions-card.component.html",
   styleUrls: ["./positions-card.component.scss"]
 })
-export class PositionsCardComponent implements OnInit, OnDestroy {
+export class PositionsCardComponent implements OnInit, OnChanges, OnDestroy {
   /** Every portfolio and which one is shown. */
   @Input() book!: PortfolioBook;
   /** The portfolio being shown. */
@@ -138,6 +154,11 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    * symbol is pointed at or reached with the keyboard, so that the rows stay one line tall.
    */
   @Input() names: Record<string, string> = {};
+  /**
+   * Where "This week's buy" and the plan say different things about a stock held: what the move does with it ("this
+   * week $500", "not this week"), with the move's reason for the pointer.
+   */
+  @Input() moveNotes: Record<string, { text: string, tip: string }> = {};
   /**
    * The page's stocks by symbol, the ones held among them: what the Portfolio view's own AI is told about each
    * holding, and where "Swings" and "Against" come from.
@@ -217,6 +238,76 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.aiWatch?.unsubscribe();
+    this.withdrawQuestion();
+  }
+
+  ngOnChanges(): void {
+    this.offerQuestion();
+  }
+
+  // ---- The question to the AI about this portfolio (it was put together by "Could add", which is folded away) ----
+
+  private offered?: { portfolio: string, build: () => Observable<StandsRequest | undefined> };
+
+  /**
+   * "What you own" offers the AI's service the question about the portfolio shown, once it holds stocks the page
+   * knows: the bar's "Ask the AI" asks with it. Offered by the placement that shows the holdings, for one portfolio
+   * at a time.
+   */
+  private offerQuestion(): void {
+    const id = this.book?.active;
+    const can = (this.part !== 'bar' || this.asksAi) && !!this.ai && !!id && this.stockMap.size > 0 && (this.view?.rows.length ?? 0) > 0;
+    if (can && this.offered?.portfolio === id) {
+      return;
+    }
+    this.withdrawQuestion();
+    if (can && id) {
+      const build = () => this.standsRequest(id);
+      this.offered = {portfolio: id, build};
+      this.ai!.offer(id, build);
+    }
+  }
+
+  private withdrawQuestion(): void {
+    if (this.offered) {
+      this.ai?.withdraw(this.offered.portfolio, this.offered.build);
+      this.offered = undefined;
+    }
+  }
+
+  /**
+   * What the AI is told about this portfolio: each holding as a share of it, with its gain in %, the cash as a share,
+   * the limit. Never dollars, never the portfolio's name. No stock to add is sent: what to buy is the buy's own AI.
+   */
+  private standsRequest(id: string): Observable<StandsRequest | undefined> {
+    return this.ai!.context().pipe(map(context => {
+      const sizing = sizingFor(this.view);
+      const held = sizing?.holdings ?? [];
+      const weighted = held.flatMap(it => {
+        const stock = this.stockMap.get(it.symbol);
+        return stock && it.value > 0 ? [{stock, value: it.value}] : [];
+      });
+      // What the plan says of each stock, in its own words, so that the AI's word can speak to the step: the share the
+      // plan would keep of a stock it says to sell down, and the weeks held. Words and shares, never dollars.
+      const selling = new Map(toSell(sizing).map(sell => [sell.symbol, sell] as const));
+      const part = portfolioAsked({
+        portfolio: id,
+        held: held.map(it => {
+          const position = this.portfolio.positions[it.symbol];
+          const paid = position ? position.shares * position.price : 0;
+          const days = this.view.rows.find(row => row.symbol === it.symbol)?.view.daysHeld;
+          const plan = planSent(this.plans.get(it.symbol));
+          return {
+            symbol: it.symbol, value: it.value, gainPercent: paid > 0 ? (it.value / paid - 1) * 100 : undefined,
+            ...(plan ? {plan} : {}), ...(selling.has(it.symbol) ? {keepValue: selling.get(it.symbol)!.keep} : {}),
+            ...(days !== undefined ? {weeks: Math.floor(days / 7)} : {}),
+          };
+        }),
+        worth: sizing?.portfolioValue, cash: this.portfolio.cash, limitPercent: sizing?.limitPercent,
+        bets: oneBetOf(weighted).bets, stocks: this.stockMap, tied: this.groups, now: new Date(), context,
+      });
+      return part.holdings.length ? {...part, candidates: []} : undefined;
+    }));
   }
 
   /** What the AI said last of the portfolio shown; none until it is asked. */
@@ -224,10 +315,18 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
     return this.book ? newestReading(this.aiState, this.book.active) : undefined;
   }
 
+  /** What it leans on and lacks, then its words on the stocks held counted ("1 watch · 8 fine"): their rows are in the table. */
   get standsFigures() {
     const reading = this.standsReading;
-    return reading ? standsFacts(reading) : [];
+    if (!reading) {
+      return [];
+    }
+    const tally = heldTally(reading, this.view?.rows.map(row => row.symbol) ?? []);
+    return [...standsFacts(reading), ...(tally ? [{label: 'Your stocks', value: tally}] : [])];
   }
+
+  /** Before the AI has read the portfolio: what asking it gives, beside the button. */
+  readonly standsInvite = 'What the portfolio leans on and lacks, and a word on each stock you hold.';
 
   get standsAsked(): string {
     const reading = this.standsReading;
@@ -326,6 +425,39 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   }
   @Input() savedIn: SavedIn = 'checking';
   @Input() notice?: BookNotice;
+  /**
+   * Which part this placement draws. The Portfolio view places the box twice (the owner, 2026-11-29: "a clean view of
+   * the portfolio - no noise"): as the bar at its top (`bar`: which portfolio, and every setting once), and as "What
+   * you own" (`own`: the holdings). `all` is both in one box, with the plan's lines between them.
+   */
+  @Input() part: 'all' | 'bar' | 'own' = 'all';
+  /**
+   * The bar offers the AI's service the question about the portfolio shown (what it holds, with the plan's step on
+   * each stock), now that "What you own" is a part of the view's one table and no placement of this box.
+   */
+  @Input() asksAi = false;
+  /** The bar: the owner's other portfolios that "This week's buy" can count and spend from, and the ones it does. */
+  @Input() others: { id: string, name: string }[] = [];
+  @Input() countWith: string[] = [];
+  /** The bar: this portfolio's "Loss budget for this purchase", in %; no field while not given. */
+  @Input() moveBudgetPercent?: number;
+  /** The bar: the view's one "Ask the AI"; no button while not given. */
+  @Input() ask?: OneAsk;
+  /**
+   * The bar: what each portfolio's plan asks for today, by its id: the kinds of its steps that ask (the dots on its
+   * tab) and the same in words (at the pointer). No entry while a plan is not worked out yet: no dot then.
+   */
+  @Input() todoOf: Record<string, { kinds: string[], says: string }> = {};
+  /** The bar, for the portfolio a broker keeps: the owner's switch and limits for orders there; none while not known. */
+  @Input() brokerSettings?: BrokerSettings;
+  /** The broker did not answer the last time it was asked: what is shown is its last copy. */
+  @Input() brokerStale = false;
+  /** The broker's keys are not set any more: its portfolio is only its last copy, and can be deleted. */
+  @Input() brokerOff = false;
+  @Output() brokerChange = new EventEmitter<Partial<BrokerSettings>>();
+  @Output() countWithChange = new EventEmitter<string[]>();
+  @Output() moveBudget = new EventEmitter<number>();
+  @Output() askAi = new EventEmitter<void>();
 
   @Output() settings = new EventEmitter<PortfolioSettings>();
   /** Open this stock's row details (to edit the position). */
@@ -341,6 +473,9 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   @Output() importBook = new EventEmitter<string>();
 
   @ViewChild('nameInput') nameInput?: ElementRef<HTMLInputElement>;
+  @ViewChild('settingsButton') settingsButton?: ElementRef<HTMLButtonElement>;
+  /** The bar: its fields are open under "Settings". Closed at first: they are entered once and seldom changed. */
+  settingsOpen = false;
 
   /** Which small form is open beside the portfolio names: none, a new portfolio, or a new name for the shown one. */
   /** What is open in place of the three links: a name being typed, or the question asked before a portfolio is deleted. */
@@ -366,13 +501,16 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   orders: RowOrder<OwnColumn>[] = [DEFAULT_SORT];
   private every = false;
   /** The rows as last ordered, with what they were ordered from, so the table is not sorted again on every look at it. */
-  private ordered?: { from: PositionRow[], orders: RowOrder<OwnColumn>[], plans: Map<string, HoldingPlan>, groups: TiedGroups, cases: Map<string, StockCase>, rows: PositionRow[] };
+  private ordered?: {
+    from: PositionRow[], orders: RowOrder<OwnColumn>[], plans: Map<string, HoldingPlan>, groups: TiedGroups, cases: Map<string, StockCase>,
+    reading?: Reading, rows: PositionRow[],
+  };
 
   readonly money = money;
   readonly signedMoney = signedMoney;
   readonly signedPercent = signedPercent;
   readonly shareCount = shareCount;
-  /** What "bad case" and "good case" are, with the typical results beside them. */
+  /** What "bad case" and "good case" are. */
   readonly casesNote = CASES_CARD_NOTE;
   /** The box's title, which texts elsewhere on the page point to. */
   readonly title = PLAN_BOX;
@@ -384,9 +522,10 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   /** The third field: a second limit of the user's own, the share of the portfolio to keep in cash. */
   readonly keepLabel = KEEP_OUT_LABEL;
   readonly keepTooltip = 'The share of this portfolio you want to keep in cash, whatever the plan offers: cash is the part that ' +
-    `cannot fall with your stocks. The plan says when you are under it, and the split in "${COULD_ADD}" leaves that money unspent. ` +
+    `cannot fall with your stocks. The plan says when you are under it, and "${MOVE_TITLE}" leaves that money unspent. ` +
     'Leave it empty to keep nothing back.';
-  readonly cashTooltip = 'The cash in this account. The portfolio is worth your stocks at today\'s prices plus this cash. ' +
+  readonly cashTooltip = 'The cash in this account. The portfolio is worth your stocks at today\'s prices plus this cash ' +
+    '(and, on the portfolio Alpaca keeps, the money set aside for buys that wait there). ' +
     'The sizes in the plan are shares of that worth; they do not depend on how much of it is cash.';
   /**
    * Shown in that field while it is empty. It showed the limit the plan starts from, a grey "10 %", and a review
@@ -395,7 +534,10 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    */
   readonly limitPlaceholder = 'not set';
   readonly limitTooltip = 'The most you are willing to lose on one stock in a bad half-year, as a share of this portfolio. ' +
-    `Until you enter your own number the plan starts from ${DEFAULT_LIMIT_PERCENT}.`;
+    `Until you enter your own number the plan starts from ${DEFAULT_LIMIT_PERCENT}. ` +
+    // Blind review 62 found the Buy plan's own loss setting beside this one with nothing to tell them apart; since
+    // 2026-11-29 that setting is in "This week's buy", named "Loss budget" there.
+    `"${MOVE_TITLE}" has its own "Loss budget": what its picks together may lose.`;
   /** What "Held" counts against: the plan keeps a stock for the 26 weeks the tests followed. */
   readonly heldColumnTooltip = 'How long you have held it. The tests followed each stock for 26 weeks (6 months), ' +
     'so the plan keeps it that long.';
@@ -425,9 +567,10 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
 
   /** The holdings in the order the table shows them: by the column chosen, the biggest holding first to start with. */
   get rows(): PositionRow[] {
-    const from = this.view.rows, {orders, plans, groups} = this, cases = this.caseMap;
-    if (this.ordered?.from !== from || this.ordered.orders !== orders || this.ordered.plans !== plans || this.ordered.groups !== groups || this.ordered.cases !== cases) {
-      this.ordered = {from, orders, plans, groups, cases, rows: this.inOrder(from)};
+    const from = this.view.rows, {orders, plans, groups} = this, cases = this.caseMap, reading = this.standsReading;
+    if (this.ordered?.from !== from || this.ordered.orders !== orders || this.ordered.plans !== plans || this.ordered.groups !== groups
+      || this.ordered.cases !== cases || this.ordered.reading !== reading) {
+      this.ordered = {from, orders, plans, groups, cases, reading, rows: this.inOrder(from)};
     }
     return this.ordered.rows;
   }
@@ -439,7 +582,7 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
       // By group alone: the holdings that move together side by side (those in no group go to the top when turned round).
       return byGroup(from, row => row.symbol, this.groups, first.direction);
     }
-    if (orders.length === 1 && first.column !== 'swings' && first.column !== 'against') {
+    if (orders.length === 1 && first.column !== 'swings' && first.column !== 'against' && first.column !== 'ai') {
       return sortedRows(from, first as RowSort, plans);
     }
     // Several columns. A holding in no group has nothing in "Group" and comes last in it, as in every other column.
@@ -449,6 +592,8 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
         // How much the price swings, and how many things speak against the stock: the most first.
         : order.column === 'swings' ? (row: PositionRow) => this.caseMap.get(row.symbol)?.volatility
         : order.column === 'against' ? (row: PositionRow) => this.caseMap.get(row.symbol)?.against.length
+        // The AI's word: the one that asks for attention first ("rethink", then "watch", then "fine").
+        : order.column === 'ai' ? (row: PositionRow) => heldRank(this.standsReading, row.symbol)
         : (row: PositionRow) => positionKey(row, order.column as SortColumn, plans),
       direction: order.direction,
     })), row => row.symbol);
@@ -459,7 +604,9 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    * key held the column is added to the order instead: rows level in the columns before it follow this one.
    */
   sortBy(column: OwnColumn, event?: { shiftKey?: boolean }): void {
-    const fromTheTop = column === 'group' || (column !== 'swings' && column !== 'against' && readsFromTheTop(column));
+    // The two of a stock's case, and the AI's word, start with the most: the most swings, the most against it, the
+    // words that ask for attention first.
+    const fromTheTop = column === 'group' || (column !== 'swings' && column !== 'against' && column !== 'ai' && readsFromTheTop(column));
     this.orders = ordersAfterClick(this.orders, column, fromTheTop, !!event?.shiftKey);
   }
 
@@ -475,6 +622,24 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   /** For a heading's arrow: which way its column goes in the order, the first key or a later one; null for no key. */
   wayOf(column: OwnColumn): 'asc' | 'desc' | null {
     return directionIn(this.orders, column) ?? null;
+  }
+
+  /**
+   * Whether a row ends with the button that removes its holding: always in "What you own" on the Portfolio view,
+   * which has one set of columns and no choice of them (the owner, 2026-11-29: "consolidate the info and remove the
+   * buttons").
+   */
+  get showsRemove(): boolean {
+    return this.allColumns || this.part === 'own';
+  }
+
+  /** At the pointer on a holding's value: how it was bought. "60 shares · paid 60.00 a share · 65.20 now · bought Oct 15, 2026". */
+  boughtTip(row: PositionRow): string {
+    const position = row.view.position, now = row.view.price;
+    return [
+      `${shareCount(position.shares)} ${position.shares === 1 ? 'share' : 'shares'}`, `paid ${position.price.toFixed(2)} a share`,
+      ...(now === undefined ? [] : [`${now.toFixed(2)} now`]), ...(position.day ? [`bought ${this.day(row)}`] : []),
+    ].join(' · ');
   }
 
   /** A click on "Key columns" or "All columns": shown at once, and the page is told, so the lists follow. */
@@ -519,8 +684,10 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
       return name;
     }
     const cases = row.risk && row.cases
-      ? [`Bad case: ${this.badCaseTooltip(row)}`, `Typical: ${this.typicalCaseTooltip(row)}`, `Good case: ${this.goodCaseTooltip(row)}`] : [];
-    return [name, this.planTooltip(row), ...cases].filter(Boolean).join('\n');
+      ? [`Bad case: ${this.badCaseTooltip(row)}`, `Good case: ${this.goodCaseTooltip(row)}`] : [];
+    // The AI's word last, under its own name: it is not one of the tested figures before it.
+    const ai = this.hasHeldAi && this.heldCell(row.symbol) ? [`${STANDS_TITLE} (${NOT_TESTED}): ${this.aiTip(row.symbol)}`] : [];
+    return [name, this.planTooltip(row), ...cases, ...ai].filter(Boolean).join('\n');
   }
 
   /** What a column heading tells a screen reader: which way its column is sorted, or nothing while the rows follow another. */
@@ -597,7 +764,7 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
 
   /** Every column of the table, for a row that spans it. */
   get columnCount(): number {
-    return this.totalsSpan + 3 + this.totalsRest;
+    return this.totalsSpan + 2 + this.totalsRest;
   }
 
   /** "Delete it": the answer to that question. The page removes the portfolio and still offers to take it back. */
@@ -606,16 +773,47 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
     this.removePortfolio.emit();
   }
 
-  /** "3 stocks · worth $12,450 · −$540 (−4.2%) since bought", and what the worth leaves out ("without AMZN"). */
-  get headline(): string {
-    const s = this.summary;
-    return s.worth === undefined ? s.count : `${s.count} · worth ${s.worth}${this.worthLeavesOut} · ${s.result} since bought`;
+  /**
+   * The portfolio summed up beside "What you own", once: what it is all worth with its cash, then its two parts (the
+   * stocks, the cash) with their shares, then the result since bought. It was said twice, with two different worths
+   * ("worth $15,000" here and "Worth with cash $20,000" under the fields; figures made up, the case of the owner's picture of 2026-11-29). Without
+   * cash the stocks are the whole: no "Worth" and no "Cash". Nothing without prices: the headline says how many then.
+   */
+  get worthFacts(): OwnFact[] {
+    const s = this.view.summary, cash = this.portfolio.cash ?? 0, total = this.view.portfolioValue;
+    if (this.loading || this.unvalued || s.value === undefined) {
+      return [];
+    }
+    const without = this.without;
+    const part = (amount: number) => {
+      const share = total && total > 0 ? amount * 100 / total : undefined;
+      const said = share === undefined ? '' : share > 0 && share < 0.5 ? 'under 1%' : `${Math.round(share)}%`;
+      const parts = [said, without].filter(Boolean).join(', ');
+      return money(amount) + (parts ? ` (${parts})` : '');
+    };
+    const count = this.summary.count;
+    const since: OwnFact = {label: 'Since bought', value: `${signedMoney(s.gain)} (${signedPercent(s.gainPercent)})`, tone: this.gainClass(s.gainPercent)};
+    if (!(cash > 0) || total === undefined) {
+      return [{label: count, value: money(s.value) + (without ? ` (${without})` : '')}, since];
+    }
+    return [
+      {label: 'Worth', value: money(total) + (without ? ` (${without})` : ''), tip: this.cashText},
+      {label: count, value: part(s.value), swatch: 'stocks'},
+      {label: 'Cash', value: part(cash), swatch: 'cash'},
+      since,
+    ];
   }
 
-  /** " (without AMZN, MSFT)" beside the headline's worth while a holding has no price: a review took it for the whole. */
-  get worthLeavesOut(): string {
-    return this.without ? ` (${this.without})` : '';
+  /** The split of the worth into the stocks and the cash, as shares of it, for the thin bar beside the figures. */
+  get split(): { stocks: number, cash: number } | undefined {
+    const s = this.view.summary, cash = this.portfolio.cash ?? 0, total = this.view.portfolioValue;
+    if (this.loading || this.unvalued || s.value === undefined || !(cash > 0) || !total || !(total > 0)) {
+      return undefined;
+    }
+    return {stocks: s.value / total * 100, cash: cash / total * 100};
   }
+
+  readonly marketSinceHelp = MARKET_SINCE_HELP;
 
   /**
    * The headline's parts, for the page to set its two figures stronger than the words around them: how many
@@ -650,7 +848,7 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   get ownFacts(): Fact[] {
     const market = againstMarketFacts(againstMarket(this.view.rows.map(row => row.view)));
     const undated = this.undatedText;
-    const compared = market.length > 0 || !undated ? market : [{label: 'Against the market', value: 'needs a purchase date', tip: undated}];
+    const compared = market.length > 0 || !undated ? market : [{label: 'Compared with the market', value: 'needs a purchase date', tip: undated}];
     // Then how far the stocks are one bet, as the page hands it in.
     return this.bet.length === 0 ? compared : [...compared, ...this.bet];
   }
@@ -659,18 +857,15 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    * The two cases of the marked stocks at once, for a row at the foot of the table: the sums of its two "case"
    * columns, with the bad one as a share of the portfolio. From two marked stocks; one has both figures in its row.
    */
-  get totals(): { label: string, bad: string, share: string, typical: string, good: string, tip: string } | undefined {
+  get totals(): { label: string, bad: string, share: string, good: string, tip: string } | undefined {
     const s = this.view.summary;
     if (s.togetherLoss === undefined || s.togetherCount < 2) {
       return undefined;
     }
-    // The typical results of the same stocks, added up like the two cases beside them.
-    const typical = this.view.rows.reduce((sum, row) => sum + (row.risk && row.cases ? row.risk.typical : 0), 0);
     return {
       label: `${s.togetherCount === 2 ? 'Both' : `All ${s.togetherCount}`} marked DIP BUY at once`,
       bad: signedMoney(-s.togetherLoss),
       share: s.togetherPercent === undefined ? '' : `${s.togetherPercent.toFixed(1)}% of this portfolio`,
-      typical: signedWholeMoney(typical),
       good: s.togetherGain === undefined ? '' : signedMoney(s.togetherGain),
       tip: this.togetherLines.join(' '),
     };
@@ -678,11 +873,89 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
 
   /** How many columns stand before the two "case" columns, and after them when every column is shown. */
   get totalsSpan(): number {
-    return 5 + (this.hasGroups ? 1 : 0) + (this.hasDates ? 2 : 0) + (this.hasStockCases ? 1 : 0);
+    return 5 + (this.showGroup ? 1 : 0) + (this.showHeld ? 1 : 0) + (this.showMarket ? 1 : 0) + (this.hasStockCases ? 1 : 0);
   }
 
   get totalsRest(): number {
-    return (this.hasStockCases ? 1 : 0) + (this.allColumns ? 4 + (this.hasDates ? 1 : 0) : 0);
+    return (this.hasStockCases ? 1 : 0) + (this.allColumns ? 3 + (this.hasDates ? 1 : 0) : 0) + (this.showsRemove ? 1 : 0) + (this.hasHeldAi ? 1 : 0);
+  }
+
+  // ---- A column that says the same in every row is said once, over the table ----
+
+  /**
+   * What a column says in every row, when it says the same in all of them: the owner's picture (2026-11-29) had nine
+   * stocks bought the same day, with "A", "week 1 of 26" and "+1.3%" in each of the nine rows. One row alone keeps its
+   * columns: a table of one says everything once already.
+   */
+  private sameIn(column: SameColumn): string | undefined {
+    const rows = this.view.rows;
+    if (rows.length < 2) {
+      return undefined;
+    }
+    const said = rows.map(row => column === 'group' ? this.groupOf.get(row.symbol)?.letter
+      : column === 'held' ? (row.view.position.day && !this.heldNote(row) ? this.held(row) : undefined)
+        : row.view.indexPercent === undefined ? undefined : this.signedPercent(row.view.indexPercent));
+    return said[0] !== undefined && said.every(it => it === said[0]) ? said[0] : undefined;
+  }
+
+  get showGroup(): boolean {
+    return this.hasGroups && this.sameIn('group') === undefined;
+  }
+
+  get showHeld(): boolean {
+    return this.hasDates && this.sameIn('held') === undefined;
+  }
+
+  get showMarket(): boolean {
+    return this.hasDates && this.sameIn('market') === undefined;
+  }
+
+  /**
+   * The line over the table: each column said once, under its own name and with its own explanation. "Held" is left
+   * out while the figures beside "What you own" say how long the money has been in (it is early): it would be said twice.
+   */
+  get sameFacts(): Fact[] {
+    if (this.loading) {
+      return [];
+    }
+    const group = this.sameIn('group'), held = this.sameIn('held'), market = this.sameIn('market');
+    const heldSaid = this.ownFacts.some(it => it.label === 'Held');
+    return [
+      ...(group ? [{label: 'Group', value: group, tip: this.groupTipOf(this.view.rows[0].symbol)}] : []),
+      ...(held && !heldSaid ? [{label: 'Held', value: held, tip: this.heldColumnTooltip}] : []),
+      ...(market ? [{label: 'Market since', value: market, tip: MARKET_SINCE_HELP}] : []),
+    ];
+  }
+
+  // ---- The AI's word on each stock held: a column of its own ("AI native", the owner, 2026-11-29) ----
+
+  readonly aiColumn = AI_COLUMN;
+  readonly aiColumnHeading = AI_COLUMN.replace('not tested', 'not tested');
+  readonly heldColumnHelp = HELD_COLUMN_HELP;
+
+  /** The column is there once the AI has said a word on a stock this portfolio holds. */
+  get hasHeldAi(): boolean {
+    const held = this.standsReading?.held;
+    return !this.loading && !!held && this.view.rows.some(row => !!held[row.symbol]);
+  }
+
+  heldCell(symbol: string): AiCell | undefined {
+    return heldCellOf(this.standsReading, symbol);
+  }
+
+  /** Asked of other holdings: its words are grey and struck through, and the pointer says why. */
+  get heldAiOld(): boolean {
+    const reading = this.standsReading;
+    return !!reading && readingIsOld(reading, this.view.rows.map(row => row.symbol));
+  }
+
+  /** At the pointer on a row's word: its sentence, and that it was asked of other stocks when it was. */
+  aiTip(symbol: string): string {
+    const cell = this.heldCell(symbol);
+    if (!cell) {
+      return 'Not asked about this stock yet. "Ask again" above has it read with the others.';
+    }
+    return (this.heldAiOld ? `${this.standsOld}: this word was for those. ` : '') + `${cell.said}. ${cell.tip}`;
   }
 
   /** Under the table, in sight: when the three cases were tested, and that it can be worse. */
@@ -693,22 +966,14 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
     return this.view.rows.some(row => !!row.risk && !!row.cases);
   }
 
-  /** What the heading "Typical" is, where the pointer rests or the Tab key lands. */
-  readonly typicalHelp = 'What the typical half-year would have added: in tests, the middle stock like it ended there after 6 months. ' +
-    'Half did better, half worse.';
-
   /**
    * What the entries in the fields come to, as figures with their names under the fields: what the portfolio is
    * worth with its cash and how much of it the cash is, the limit in dollars, the share kept outside stocks in
    * dollars with whether the cash covers it, and both sides of the level picked for taking a profit in its test.
    */
   get settingFacts(): Fact[] {
+    // The worth with its cash and the cash's share are said once, beside "What you own" (`worthFacts`).
     const facts: Fact[] = [];
-    const cash = this.cashText, total = this.view.portfolioValue;
-    if (cash && total !== undefined) {
-      facts.push({label: 'Worth with cash', value: money(total) + (this.without ? ` (${this.without})` : ''), tip: cash},
-        {label: 'In cash', value: `${((this.portfolio.cash ?? 0) / total * 100).toFixed(1)}%` + (this.without ? ` (${this.without})` : ''), tip: cash});
-    }
     const limit = this.limitText;
     if (limit) {
       // Under the name of its field: "Limit on one stock" beside sizes that are larger read as a cap on what goes in.
@@ -741,11 +1006,18 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    */
   get hasAbout(): boolean {
     return this.savedIn !== 'checking' && (!!this.cashText || !!this.limitText || !!this.reserveText || !!this.profitText
-      || (this.hasPositions && !this.loading));
+      || (this.hasPositions && !this.loading) || !this.hasPositions);
   }
 
   /**
-   * Whether a line of the comparison with the market is the one that says it is too early to mean much. The first
+   * While the portfolio holds nothing: what a row will show once it does. Explanation, so behind "How to read this
+   * box"; in sight it stood as a second sentence after the instruction (the owner, 2026-11-29: too verbose).
+   */
+  readonly rowsAbout = 'Each stock you own gets a row here: how it is doing, how it compares with the market, and what a ' +
+    'bad or a good half-year could mean for it.';
+
+  /**
+   * Whether a line of the comparison with the market is the one that says it is too early to tell. The first
    * figure a reader meets here is the result so far, often a loss in red; this sentence is what puts it in
    * proportion, so the page sets it in the full ink and not in the grey of a note.
    */
@@ -759,7 +1031,7 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    * in this table and no form in its details (the owner had "Enter what you hold" removed from them): its first
    * purchase is recorded from its row in "Could add".
    */
-  readonly howToChange = 'Bought or sold? Click the stock\'s symbol here to record it; a first purchase is recorded with "Add" in "Could add".';
+  readonly howToChange = `Bought or sold? Click its symbol to record it. A new stock: "Add" in "${MOVE_TITLE}".`;
 
   /** What the user's limit comes to in dollars, once it is known. */
   /**
@@ -773,9 +1045,12 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
       || worth === undefined || !(worth > 0) || budget === undefined) {
       return '';
     }
-    const part = percent >= 100 ? 'all of this portfolio' : percent >= 50 ? 'half of this portfolio or more' : 'a quarter of this portfolio or more';
-    return `${percent}% is ${money(budget)}: you would accept to lose ${part} on one stock. ` +
-      `The limit is a share of it: if you meant $${percent}, enter ${Number((percent / worth * 100).toPrecision(2))}.`;
+    // Two short sentences (the owner, 2026-11-29: the two long ones were "too verbose and hard to understand").
+    const part = percent >= 100 ? 'the whole portfolio' : percent > 50 ? 'over half the portfolio' : percent === 50 ? 'half the portfolio'
+      : percent > WIDE_LIMIT ? 'over a quarter of the portfolio' : 'a quarter of the portfolio';
+    return `${percent}% means you accept losing ${money(budget)} on one stock: ${part}. ` +
+      // To three figures: at two, "0.11" for $50 of $43,900 came to $48.
+      `Meant $${percent}? Enter ${Number((percent / worth * 100).toPrecision(3))}.`;
   }
 
   get limitText(): string {
@@ -801,10 +1076,10 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    */
   readonly profitLabel = TAKE_PROFIT_LABEL;
   readonly profitLevels: readonly number[] = takeProfitOffer().map(it => it.level);
-  readonly profitTooltip = 'A level of your own for taking a profit on a stock you bought as a DIP BUY, in its first 6 months. ' +
-    'Once such a stock is up that much on what you paid, the plan says so, and for the others it gives the price of a sell order ' +
-    'at that level. In a test, selling there made a loss rarer and gave less on average than keeping, so the plan still says KEEP. ' +
-    'Leave it at "no level" to have neither.';
+  // At most 50 words (a review of the page's words, 2026-11-28: 84). "no level" is the field's first choice, in sight.
+  readonly profitTooltip = 'Your own level for taking a profit on a DIP BUY in its first 6 months: once it is up that much, the plan ' +
+    'says so, with a sell order\'s price. Tested: selling there made a loss rarer but gave less on average than keeping; ' +
+    'the plan still says KEEP.';
 
   /** The level in force: the portfolio's, when it is one that is on offer. A level the tests do not offer counts as none. */
   get profitLevel(): number | undefined {
@@ -832,8 +1107,8 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
     if (!reserve) {
       // An empty field says nothing about itself: what it is for, until a share is entered.
       // ("What you keep outside stocks" is the share that is set: with none set, the cash is not called that.)
-      return `No share is set to keep outside stocks. Enter one under "${KEEP_OUT_LABEL}" to have the plan and the split in ` +
-        `"${COULD_ADD}" leave it in cash.`;
+      return `No share is set to keep outside stocks. Enter one under "${KEEP_OUT_LABEL}" to have the plan and ` +
+        `"${MOVE_TITLE}" leave it in cash.`;
     }
     const share = `${shareText(reserve.percent)}% of this portfolio is`;
     if (reserve.atLeast) {
@@ -921,7 +1196,7 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
       case 'database':
         return 'Saved in the database on this computer.';
       case 'memory':
-        return 'Not saved: this is the development server. What you enter here is gone when it stops.';
+        return 'Not saved: the development server forgets what you enter when it stops.';
       case 'browser':
         return 'Saved in this browser only: the database is not answering. Start the app with "docker compose up -d".';
       default:
@@ -1024,19 +1299,6 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
     return `In tests, 1 in 10 stocks like this gained ${row.cases.gainPercent}% or more after 6 months. Here that would be the amount shown.`;
   }
 
-  /** Between the two cases: where the middle stock of its kind ended, at what this holding is worth. */
-  typicalCase(row: PositionRow): string {
-    return row.risk && row.cases ? signedWholeMoney(row.risk.typical) : '—';
-  }
-
-  typicalCaseTooltip(row: PositionRow): string {
-    if (!row.risk || !row.cases) {
-      return NOT_MEASURED;
-    }
-    return `In tests, the typical stock like this ended at ${signedPercent(row.cases.typicalPercent)} after 6 months: half did better, half worse. ` +
-      'Here that would be the amount shown.';
-  }
-
   /** What the plan says about this stock; undefined until the plan is worked out. */
   planOf(row: PositionRow): HoldingPlan | undefined {
     return this.plans.get(row.symbol);
@@ -1048,6 +1310,11 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    */
   levelNote(row: PositionRow): string {
     return this.planOf(row)?.level?.label ?? '';
+  }
+
+  /** What "This week's buy" does with a stock where it and the plan disagree; nothing where they agree. */
+  moveNote(row: PositionRow): string {
+    return this.moveNotes[row.symbol]?.text ?? '';
   }
 
   /** The amount that goes with the plan's verb: what to keep, or what can be added. Nothing for most stocks. */
@@ -1080,8 +1347,9 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
     }
     // The one place a row's word is explained (the owner's choice: the same sentences used to stand under the
     // table as well, and read as a repeat). Who uses the keyboard finds them in the heading's explanation.
+    const move = this.moveNotes[row.symbol];
     return `${plan.verb}: ${plan.text}` + (plan.level ? `\n${plan.level.verb}: ${plan.level.text}` : '') +
-      (plan.add ? `\n${plan.add.verb}: ${plan.add.text}` : '');
+      (plan.add ? `\n${plan.add.verb}: ${plan.add.text}` : '') + (move ? `\n${move.tip}` : '');
   }
 
   /**
@@ -1102,6 +1370,96 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
   toDoText(portfolioId: string): string {
     const verbs = this.toDo[portfolioId] ?? [];
     return verbs.length > 0 ? `to do: ${verbs.join(', ')}` : '';
+  }
+
+  /**
+   * The bar: the dots on a portfolio's tab (the owner, 2026-11-30: "tabs with green/red/neutral dot to signify
+   * action", and amber for what asks for a decision). Red: its plan says to sell some of a stock. Amber: it asks for
+   * something that is neither a sale nor a purchase (your call on a stock, a setting, a price). Green: there is
+   * something to buy. Grey: nothing is asked. No dot while the plan is not worked out.
+   */
+  dotsOf(portfolioId: string): string[] | undefined {
+    const kinds = this.todoOf[portfolioId]?.kinds;
+    if (!kinds) {
+      return undefined;
+    }
+    const dots = [
+      kinds.includes('trim') ? 'sell' : '', kinds.some(kind => kind !== 'trim' && kind !== 'buy') ? 'decide' : '', kinds.includes('buy') ? 'buy' : '',
+    ].filter(Boolean);
+    return dots.length ? dots : ['none'];
+  }
+
+  /**
+   * The portfolio shown is the one a broker keeps (the owner's practice account at Alpaca): its cash and holdings are
+   * the broker's, so the bar offers no rename, no delete and no typing of its cash, and it counts no other portfolio.
+   */
+  get kept(): boolean {
+    return isKeptByBroker(this.portfolio);
+  }
+
+  /** The other portfolios "Also count" can offer: never the broker's, which is not the owner's real money. */
+  get countable(): { id: string, name: string }[] {
+    return this.others.filter(other => other.id !== BROKER_ACCOUNT);
+  }
+
+  /**
+   * In sight, over the figures, when the last try to copy the account failed: they are then an older copy. ("as of"
+   * stood only beside the cash, inside "Settings", which is closed.)
+   */
+  get staleSaid(): string {
+    const when = asOfText(this.portfolio.broker?.syncedAt ?? '', new Date());
+    return `Alpaca is not answering: what is shown is its copy${when ? ' ' + when : ''}. Orders that wait there may be missing from the table until it answers.`;
+  }
+
+  /** "as of 14:05": when the broker's portfolio was last copied, beside its cash. */
+  get asOf(): string {
+    return asOfText(this.portfolio.broker?.syncedAt ?? '', new Date(), this.brokerStale);
+  }
+
+  /** The same in words: at the pointer on the tab, and after its name for a screen reader. */
+  tabSays(portfolioId: string): string {
+    return this.todoOf[portfolioId]?.says ?? '';
+  }
+
+  /** The bar: what "Settings" says while its fields are closed: the limits that are set, in the order of their fields. */
+  get settingsSaid(): string {
+    const percent = (share: number) => `${+share.toFixed(2)}%`;
+    const p = this.portfolio;
+    return [
+      this.kept && this.brokerSettings ? `trading ${this.brokerSettings.enabled ? 'on' : 'off'}` : '',
+      p.lossBudgetPercent == null ? 'limit not set' : `${percent(p.lossBudgetPercent)} a stock`,
+      this.moveBudgetPercent !== undefined ? `${percent(this.moveBudgetPercent)} this week's buy` : '',
+      p.reservePercent ? `keep ${percent(p.reservePercent)}` : '',
+      this.profitLevel !== undefined ? `profit at +${this.profitLevel}%` : '',
+    ].filter(Boolean).join(' · ');
+  }
+
+  /** At the pointer on "Settings": which fields it opens; and, while one of them warns, the warning itself. */
+  get settingsTip(): string {
+    const fields = [
+      this.cashLabel, this.limitLabel, this.keepLabel, ...(this.profitLevels.length > 0 ? [this.profitLabel] : []),
+      ...(this.moveBudgetPercent !== undefined ? [this.moveBudgetLabel] : []), ...(this.countable.length > 0 && !this.kept ? [this.countWithLabel] : []),
+    ];
+    const warning = this.problem || this.limitWarning;
+    return `What the plan works from, to read and to change: ${fields.join(', ')}.` + (warning ? `\n${warning}` : '');
+  }
+
+  /** Escape in the open settings: they close, and the keyboard is back on their button. */
+  closeSettings(event?: Event): void {
+    if (this.settingsOpen) {
+      event?.stopPropagation();
+      this.settingsOpen = false;
+      this.settingsButton?.nativeElement.focus();
+    }
+  }
+
+  /** A click anywhere outside the open settings closes them. */
+  @HostListener('document:click', ['$event'])
+  clickedElsewhere(event: Event): void {
+    const menu = this.host?.nativeElement.querySelector('.settings-menu');
+    if (this.settingsOpen && !(event.target instanceof Node && menu?.contains(event.target))) {
+      this.settingsOpen = false;
+    }
   }
 
   weight(row: PositionRow): string {
@@ -1126,6 +1484,37 @@ export class PositionsCardComponent implements OnInit, OnDestroy {
    */
   get problem(): string {
     return this.refused?.portfolio === this.portfolio ? this.refused.text : '';
+  }
+
+  readonly moveBudgetLabel = 'Loss budget';
+  readonly moveBudgetTooltip = `Loss budget for this purchase, in % of this portfolio: the most the stocks "${MOVE_TITLE}" buys here ` +
+    'should lose together in a bad half-year. Above 0, at most 50.';
+  readonly countWithLabel = 'Also count';
+  readonly countWithTooltip = `The other portfolios "${MOVE_TITLE}" counts as owned and spends from, each with its own cash and limits. ` +
+    'Kept with the portfolio shown.';
+
+  readonly trackByOther = (_: number, other: { id: string }) => other.id;
+
+  isCounted(id: string): boolean {
+    return this.countWith.includes(id);
+  }
+
+  toggleCount(id: string, event: Event): void {
+    const on = (event.target as HTMLInputElement).checked;
+    this.countWithChange.emit(on ? [...this.countWith.filter(it => it !== id), id] : this.countWith.filter(it => it !== id));
+  }
+
+  /** The loss budget for this purchase, typed: kept when above 0% and at most 50%; else what was there stays, and a line says why. */
+  setMoveBudget(field: HTMLInputElement): void {
+    const value = field.value.trim() === '' ? NaN : Number(field.value);
+    if (!Number.isFinite(value) || value <= 0) {
+      this.refuse(field, this.moveBudgetPercent, 'A loss budget is a share above 0%, so it stays as it was.');
+      return;
+    }
+    const percent = Math.min(50, value);
+    field.value = String(percent);
+    this.refused = value > 50 ? {portfolio: this.portfolio, text: 'A loss budget is at most 50% of the portfolio: it is 50%.'} : undefined;
+    this.moveBudget.emit(percent);
   }
 
   /**

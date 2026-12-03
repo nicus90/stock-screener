@@ -32,6 +32,8 @@ export type ScoreInput = {
   correlationWithOwned?: number
   /** What the portfolio already holds of it, directly and through funds, as a share of its value (0 to 1). */
   ownedShare: number
+  /** What `ownedShare` is a share of, for the note: "the portfolio" unless other portfolios count too. */
+  ownedWhere?: string
 };
 
 export type Score = {
@@ -54,7 +56,8 @@ export function scoreOf(input: ScoreInput, weights: Weights = WEIGHTS): Score {
   const notes: Score['notes'] = {tested: [], fit: [], context: []};
 
   let tested = 100 - 1.2 * input.cases.bad + 2 * input.cases.typical;
-  notes.tested.push(`tested bad case −${round(input.cases.bad)}%`, `typical ${signed(input.cases.typical)}%`);
+  // The typical case counts here but is not named: the owner, 2026-11-29, "worst and best case should be sufficient".
+  notes.tested.push(`tested bad case −${round(input.cases.bad)}%`);
   if (input.volatility !== undefined) {
     notes.tested.unshift(`swings ${Math.round(input.volatility)}% a year`);
   }
@@ -67,14 +70,14 @@ export function scoreOf(input: ScoreInput, weights: Weights = WEIGHTS): Score {
   if (input.correlationWithOwned !== undefined && Number.isFinite(input.correlationWithOwned)) {
     const r = Math.max(0, Math.min(1, input.correlationWithOwned));
     fit = 100 * (1 - r);
-    notes.fit.push(`moved with what you own at ${input.correlationWithOwned.toFixed(2)}`);
+    notes.fit.push(`moved ${togetherness(input.correlationWithOwned)} what you own`);
   } else {
     notes.fit.push('nothing owned to compare it with');
   }
   const ownedPercent = input.ownedShare * 100;
   if (ownedPercent > OWNED_FREE_PERCENT) {
     fit -= 10 * (ownedPercent - OWNED_FREE_PERCENT);
-    notes.fit.push(`${Math.round(ownedPercent)}% of the portfolio already in it`);
+    notes.fit.push(`${Math.round(ownedPercent)}% of ${input.ownedWhere ?? 'the portfolio'} already in it`);
   }
 
   let context = 50;
@@ -85,7 +88,8 @@ export function scoreOf(input: ScoreInput, weights: Weights = WEIGHTS): Score {
   }
   if (c.rating !== undefined) {
     context += (3 - c.rating) / 2 * 15;
-    notes.context.push(`rating ${c.rating.toFixed(1)}`);
+    // Which end is good, said (a blind review, 2026-11-29: "rating 1.4" alone did not say).
+    notes.context.push(`analysts rate it ${c.rating.toFixed(1)} (1 best, 5 worst)`);
   }
   if (c.resultsInDays !== undefined && c.resultsInDays <= 7) {
     context -= 15;
@@ -120,4 +124,12 @@ function round(x: number): number {
 
 function signed(x: number): string {
   return (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(round(x));
+}
+
+/** How closely two stocks moved together over the past year, in words: the correlation said without the number. */
+function togetherness(r: number): string {
+  if (r < 0) {
+    return 'apart from';
+  }
+  return `${r < 0.3 ? 'little' : r < 0.6 ? 'partly' : 'closely'} with`;
 }

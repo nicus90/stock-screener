@@ -3,7 +3,7 @@ import {HttpClient, HttpHeaders} from '@angular/common/http';
 import {catchError, forkJoin, from, map, mergeMap, Observable, of, switchMap, tap, toArray} from 'rxjs';
 import {
   API_KEY, asList, attachCharts, attachForecasts, chartsPath, forecastsPath, marketOf, pickStockId, quotesPath, SPY_ID,
-  stockIdPath, VIX_ID
+  stockIdPath, suggestionsFrom, SymbolSuggestion, VIX_ID
 } from './msn-requests';
 
 // The request paths and the shaping of the answers are in msn-requests.ts, shared with the daily recorder
@@ -32,6 +32,14 @@ export class MicrosoftMoneyService {
 
   getStockId(symbol: string): Observable<any> {
     return this.http.get<any>(stockIdPath(symbol), {headers: this.defaultHeaders});
+  }
+
+  /** Stocks whose symbol or company name fits what was typed, for the suggestions under a symbol field. */
+  searchSymbols(query: string): Observable<SymbolSuggestion[]> {
+    return this.http.get<any>(stockIdPath(encodeURIComponent(query.trim())), {headers: this.defaultHeaders}).pipe(
+      map(suggestionsFrom),
+      catchError(() => of([])),
+    );
   }
 
   getKeyRatios(id: string): Observable<any> {
@@ -71,6 +79,22 @@ export class MicrosoftMoneyService {
         return of({});
       })
     );
+  }
+
+  /**
+   * The same fund further back, for a holding bought more than a year ago: five years of weekly closes, then every
+   * month's close since 1993, the finer first. Asked only when a holding needs it. A series that does not come is
+   * left out; none at all is an empty list.
+   */
+  getIndexHistoryLong(): Observable<ChartSeries[]> {
+    const one = (type: '5Y' | 'All') => this.http.get<unknown>(chartsPath([SPY_ID], type), {headers: this.defaultHeaders}).pipe(
+      map(response => asList<ChartData>(response).find(it => it?.instrumentId === SPY_ID)?.series),
+      catchError(error => {
+        console.warn('S&P 500 history unavailable', error);
+        return of(undefined);
+      }),
+    );
+    return forkJoin([one('5Y'), one('All')]).pipe(map(all => all.filter((it): it is ChartSeries => !!it)));
   }
 
   /** One year of daily closes of the S&P 500 ETF (SPY), to compare a position with the index since it was bought. */

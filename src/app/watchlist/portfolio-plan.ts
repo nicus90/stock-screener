@@ -3,7 +3,7 @@ import {Figures} from "./evidence";
 import {Candidate, planSteps, PlanStep} from "./plan";
 import {portfolioView, PortfolioView, PositionRow} from "./portfolio-view";
 import {Portfolio} from "./positions";
-import {Addition, additions, fitOf, readingOf, recommend, Recommendation, RowReading, sizingFor, SizingInput} from "./recommendations";
+import {Addition, additions, fitOf, recommend, Recommendation, sizingFor, SizingInput} from "./recommendations";
 import {computeSignal, signalFor, wasDipBuy} from "./signal";
 import {casesFor} from "./sizing";
 import {SnapshotLog} from "./snapshot-log";
@@ -26,6 +26,7 @@ export type PlanContext = {
   /** The S&P 500 now and over the past year, to compare each holding with the market since it was bought. */
   indexNow?: number
   indexHistory?: ChartSeries
+  indexHistoryLong?: ChartSeries[]
   /** Market fear: the VIX now, and whether it is at the level the tests found better for buying. */
   fear?: { vix: number, high: boolean }
   /** Fixes "today" for the marks (tests); the cached live marks are used when omitted. */
@@ -46,8 +47,6 @@ export type PortfolioPlan = {
   recommendations: Recommendation[]
   /** What can still be added to the stocks it holds that are marked DIP BUY. */
   additions: Addition[]
-  /** The first recommendation worked out in words, for "Could add" to show under its table; none while there is no size. */
-  reading?: RowReading
   /**
    * What the sizes above were worked out from: "Could add" splits the portfolio's cash between the stocks the user
    * ticks from the same worth, limit and holdings (cash-split.ts). None while the portfolio is worth nothing.
@@ -64,7 +63,7 @@ export type PortfolioPlan = {
 export function planFor(portfolio: Portfolio, context: PlanContext): PortfolioPlan {
   const {stocks, figures, now} = context;
   const view = portfolioView(portfolio, stocks, {
-    today: context.today, indexNow: context.indexNow, indexHistory: context.indexHistory, now, cases: figures?.cases,
+    today: context.today, indexNow: context.indexNow, indexHistory: context.indexHistory, indexHistoryLong: context.indexHistoryLong, now, cases: figures?.cases,
   });
   // The stocks marked DIP BUY that this portfolio does not own, with what the tests found for their kind. One that
   // another portfolio owns is still offered to this one.
@@ -96,7 +95,6 @@ export function planFor(portfolio: Portfolio, context: PlanContext): PortfolioPl
     view, steps: news ? [news, ...steps] : steps,
     recommendations,
     additions: sizing ? additions(sizing, figures) : [],
-    reading: readingOf(recommendations[0], sizing, figures),
     sizing,
     unchecked,
   };

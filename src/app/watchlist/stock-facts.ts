@@ -42,11 +42,6 @@ export const FACT_HELP = {
     'price. Context only: it made no difference in tests.',
 } as const;
 
-/** Under the table: which of the four the mark rests on, and that the other two are no reason to pick. */
-export const FACTS_NOTE = `"${FACT_COLUMNS.dropped}" and "${FACT_COLUMNS.growing}" are what the DIP BUY mark rests on. ` +
-  `"${FACT_COLUMNS.target}" cannot be tested yet and "${FACT_COLUMNS.holders}" made no difference in tests: ` +
-  'they are context, not a tested reason to pick one.';
-
 /**
  * The four facts of a stock, or nothing for a stock the page cannot judge (a fund, a company with too little
  * history): such a stock has no mark and is never in the box.
@@ -65,7 +60,8 @@ export function factsOf(stock: Stock | undefined, signal: Signal = stock ? signa
   const ownersLine = signal.notes.find(it => it.includes(OWNERS_CONTEXT));
   const cost = ownersLine ? costDistributionFor(stock) : null;
   return {
-    dropped: signal.belowHigh === undefined ? '' : `−${signal.belowHigh.toFixed(0)}%`,
+    // At its high, or within half a percent of it, it has not dropped: "0%", not "−0%".
+    dropped: signal.belowHigh === undefined ? '' : Math.round(signal.belowHigh) === 0 ? '0%' : `−${signal.belowHigh.toFixed(0)}%`,
     droppedTip: signal.belowHigh === undefined ? '' : `${signal.belowHigh.toFixed(1)}% below its highest price of the past year.`,
     growing: growthChipText(growthOutlook(stock)),
     growingTip: signal.growthText ? `${signal.growthText.charAt(0).toUpperCase()}${signal.growthText.slice(1)}.` : '',

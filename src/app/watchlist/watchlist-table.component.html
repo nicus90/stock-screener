@@ -6,26 +6,64 @@
 
 <!-- The portfolio's view: what you own and what to do about it, what could be added, and how the plan was tested. -->
 <div class="view-portfolio" [hidden]="shows !== 'portfolio'">
-<!-- One box for the portfolio being shown: its cash and limit, today's plan for it as lines, and what it holds. -->
-<app-positions-card [book]="book" [portfolio]="portfolio" [view]="positions" [together]="positionsTogether" [bet]="positionsBet"
+<!-- The bar (the owner, 2026-11-30, of the header prototype's layout 1: "I like this one"): the portfolios as tabs, a
+     dot on each for what its plan asks today; and one strip joined to the tab shown: what there is to do, named once;
+     every setting behind one "Settings" button (its cash and limits, the loss budget of "This week's buy" and the
+     portfolios it counts) and the view's one "Ask the AI"; what the plan says of the settings; then the head. -->
+<app-positions-card #bar part="bar" [asksAi]="true" [book]="book" [portfolio]="portfolio" [view]="positions"
                     [plan]="working || planTrouble ? noSteps : plan" [toDo]="working || planTrouble ? nothingYet : toDo"
                     [loading]="working && !noPrices" [unvalued]="noPrices" [savedIn]="savedIn" [notice]="notice"
-                    [names]="companyNames" [stocks]="stocksBySymbol" [tied]="tied" [allColumns]="view === 'all'" (allColumnsChange)="setView($event ? 'all' : 'decision')"
-                    (settings)="saveSettings($event)" (open)="showStock($event)" (remove)="removePosition($event)"
-                    (undo)="undoChange()" (selectPortfolio)="selectPortfolio($event)" (addPortfolio)="addPortfolio($event)"
+                    [names]="companyNames" [stocks]="stocksBySymbol" [tied]="tied"
+                    [others]="moveOthers" [countWith]="portfolio.countWith ?? []" [moveBudgetPercent]="shownBudgetPercent" [ask]="ask" [todoOf]="tabsToDo"
+                    [brokerSettings]="brokerSettings" [brokerStale]="brokerStale" [brokerOff]="brokerOff" (brokerChange)="changeBrokerSettings($event)"
+                    (settings)="saveSettings($event)" (undo)="undoChange()" (selectPortfolio)="selectPortfolio($event)" (addPortfolio)="addPortfolio($event)"
                     (renamePortfolio)="renamePortfolio($event)" (removePortfolio)="removePortfolio()"
+                    (countWithChange)="saveCountWith($event)" (moveBudget)="saveMoveSettings({id: shownId, planBudgetPercent: $event})" (askAi)="askTheAi()"
                     (exportBook)="exportBook()" (importBook)="importBook($event)">
-  <app-plan-card [steps]="plan" [loading]="working || !!planTrouble" [instead]="planTrouble" (retry)="retry()"
-                 (open)="showStock($event)" (tests)="showPlanTests()" (couldAdd)="showCouldAdd()"></app-plan-card>
+  <!-- What there is to do with the portfolio shown, named once: the line the strip is read for. The box under the
+       strip is named by it (`aria-labelledby`). -->
+  <h2 strip-lead class="todo-lead" id="todo-lead">
+    <ng-container *ngIf="working || planTrouble; else said">Your portfolio</ng-container>
+    <ng-template #said>
+      <ng-container *ngIf="leadParts.length > 0; else nothingToDo">To do: <span class="todo-part" *ngFor="let part of leadParts; trackBy: byVerb; let last = last"><span
+        [class]="'todo-verb ' + part.kind">{{ part.verb }}</span><ng-container *ngIf="part.count"> {{ part.count }}</ng-container><span class="sep" *ngIf="!last" aria-hidden="true"> · </span></span></ng-container>
+      <ng-template #nothingToDo>Nothing to do today</ng-template>
+    </ng-template>
+  </h2>
+  <!-- In the bar, of the plan: what changed since yesterday (on a day something did), and what its settings lack.
+       When the plan cannot be worked out at all, that is said here, with "Try again". -->
+  <app-plan-card [steps]="plan" [only]="barSteps" [record]="false" [loading]="working || !!planTrouble" [instead]="planTrouble" (retry)="retry()"
+                 (open)="showStock($event)"></app-plan-card>
+  <!-- The head, in the strip: what the steps change as figures, what the AI concluded on one row, the risks as chips,
+       and the portfolio shown drawn as it is today and as it would be after the steps under it (what the plan says to
+       sell down, what "This week's buy" buys). -->
+  <app-portfolio-head strip-body [view]="working || planTrouble ? undefined : head" [ai]="headAi" [loading]="working && !noPrices"
+                      [names]="tableNames" (jump)="jumpToStock($event)"></app-portfolio-head>
 </app-positions-card>
 
-<!-- The stocks marked DIP BUY that this portfolio does not hold, each with its size as a share of the portfolio.
-     The plan's BUY line jumps here: the box can be named and can take the keyboard without being a tab stop. -->
-<app-could-add id="could-add" tabindex="-1" [recommendations]="recommendations" [reading]="reading" [portfolio]="shownName" [marked]="marks.dipBuy"
-               [fresh]="newlyMarked" [loading]="working" [instead]="noPrices ? noPricesShort : ''" (open)="showStock($event)"
-               [additions]="additions" [sizing]="sizing" [cash]="portfolio.cash" [names]="couldAddNames" [facts]="couldAddFacts" [stocks]="stocksBySymbol" [cases]="couldAddCases"
-               [prices]="couldAddPrices" [positions]="portfolio.positions" [today]="today" (trade)="recordTrade($event, true)" (trades)="recordTrades($event)"
-               [portfolioId]="shownId" [tied]="tied" [unpriced]="unpricedHeld" [unchecked]="couldAddUnchecked" [keep]="positions.reserve?.dollars"></app-could-add>
+<!-- One box for what there is to do with the portfolio shown (the owner, 2026-11-29: "drive to action on the
+     portfolio rather than only surfacing info"): named once, in the strip over it, then one table (prototype 4, layout U: "the
+     portfolio needs to clearly show positions plus sugestion and new additions if any"): what it holds, a stock a row
+     with what the plan says of it and what the AI suggests beside that; what this week's buy adds; what it leaves out.
+     The plan's notes on buying and what it did in its test stand under it. -->
+<section class="todo-box" aria-labelledby="todo-lead">
+  <!-- Of the plan's steps about holdings, the two no row can say: a stock without a price, and the price of a sell
+       order at the level set. What the plan says of each stock (sell some, your call, keep) is in its row. -->
+  <app-plan-card class="own-lines" [steps]="plan" [only]="ownSteps" [record]="false" [loading]="working || !!planTrouble"
+                 (open)="showStock($event)"></app-plan-card>
+
+  <app-portfolio-table id="buy-move" tabindex="-1" [bare]="true" [portfolios]="movePortfolios" [fresh]="newlyMarked" [unchecked]="moveUnchecked"
+                       [stocks]="stocksBySymbol" [cases]="moveCases" [tied]="tied" [names]="tableNames" [loading]="working && !noPrices" [today]="today"
+                       [positions]="movePositions" [planSteps]="working || planTrouble ? noSteps : plan"
+                       [ownView]="positions" [cashAfter]="head?.after?.cash" [log]="log" [indexNow]="indexNow" [detail]="ownDetailTemplate"
+                       [unvalued]="noPrices" [checking]="savedIn === 'checking'" [broker]="brokerOfTable"
+                       (shown)="onMoveShown($event)" (settings)="saveMoveSettings($event)" (ordered)="syncBroker()"
+                       (open)="showStock($event)" (trades)="recordMoveTrades($event)"></app-portfolio-table>
+  <!-- Under the buy: the plan's notes on buying (cash held back, a fearful market, how many stocks), then what the plan
+       did in its test, with the way to the tests. -->
+  <app-plan-card class="buy-lines" [steps]="plan" [only]="buySteps" [loading]="working || !!planTrouble"
+                 (open)="showStock($event)" (tests)="showPlanTests()"></app-plan-card>
+</section>
 
 <!-- Not shown while the first prices arrive: the boxes over it are still growing then, and it stood in the first
      screen for a few seconds and dropped hundreds of pixels when they were done. -->
@@ -43,16 +81,14 @@
     <mat-button-toggle value="decision" matTooltip="What a mark rests on, and the context most worth a glance">Key columns</mat-button-toggle>
     <mat-button-toggle value="all" matTooltip="Every column, including context the marks do not use">All columns</mat-button-toggle>
   </mat-button-toggle-group>
-  <!-- A stock is found by its symbol or its company's name: Enter opens its row. A native list of the stocks in the
-       lists offers them while typing. -->
+  <!-- A stock is found by its symbol or its company's name: Enter opens its row. The stocks in the lists that fit
+       are offered while typing; picking one opens it. -->
   <form class="find" role="search" (ngSubmit)="findStock()">
     <label class="visually-hidden" for="find-stock">Find a stock in your lists, by its symbol or its company's name</label>
-    <input id="find-stock" type="search" name="find" autocomplete="off" spellcheck="false" maxlength="40"
-           placeholder="Find a stock   /" list="find-stock-options" aria-describedby="find-stock-problem"
+    <input #findField id="find-stock" type="search" name="find" autocomplete="off" spellcheck="false" maxlength="40"
+           placeholder="Find a stock   /" aria-describedby="find-stock-problem" [matAutocomplete]="findSuggest.panel"
            [(ngModel)]="findText" (input)="onFindInput($any($event.target).value)">
-    <datalist id="find-stock-options">
-      <option *ngFor="let it of findable; trackBy: trackBySymbolOf" [value]="it.symbol">{{ it.name }}</option>
-    </datalist>
+    <app-symbol-suggest #findSuggest [for]="findField" [known]="findable" (picked)="findStock()"></app-symbol-suggest>
     <span class="find-problem" id="find-stock-problem" role="status">{{ findProblem }}</span>
     <span class="find-note" role="status">{{ findNote }}</span>
   </form>
@@ -190,6 +226,20 @@
 <ng-template #detailTemplate let-row="row">
   <app-signal-detail [stock]="row" [noVerdict]="noVerdictFor(row)" [news]="newsFor(row)" [log]="log" [today]="today"
                      [back]="backFrom(symbolOf(row))" (goBack)="backToPlan()" (closeDetails)="closeStock(row)">
+    <ng-container *ngTemplateOutlet="stakeTemplate; context: {row: row}"></ng-container>
+  </app-signal-detail>
+</ng-template>
+
+<!-- The same details under a row of the Portfolio view's table: a stock held there shows what the portfolio shown
+     holds of it, with the forms that record a purchase or a sale. "Close these details" closes that row. -->
+<ng-template #ownDetailTemplate let-row="row">
+  <app-signal-detail [stock]="row" [noVerdict]="noVerdictFor(row)" [news]="newsFor(row)" [log]="log" [today]="today"
+                     (closeDetails)="closeInTable(row)">
+    <ng-container *ngTemplateOutlet="stakeTemplate; context: {row: row}"></ng-container>
+  </app-signal-detail>
+</ng-template>
+
+<ng-template #stakeTemplate let-row="row">
     <!-- The reader's stake in the stock: what the shown portfolio holds of it, and only for a stock that is held.
          The owner had the rest removed: first the parts that had nothing to say ("No size: it is not marked DIP
          BUY.", "Not in this portfolio." and the button "Enter what you hold": "I don't need it there"), then "Where
@@ -213,11 +263,10 @@
     </div>
     <app-position-panel *ngIf="stakeOf(row) as stake" [stock]="row" [row]="stake.row" [cases]="casesOf(row)" [budget]="stake.budget"
                         [today]="today" [portfolio]="book.portfolios.length > 1 ? stake.name : ''" [cash]="stake.cash"
-                        [keep]="stake.keep"
+                        [keep]="stake.keep" [keptByBroker]="stake.kept"
                         (save)="savePosition($event, stake.id)" (remove)="removePosition($event, stake.id)"
                         (trade)="recordTrade($event, false, stake.id)">
     </app-position-panel>
-  </app-signal-detail>
 </ng-template>
 
 <!-- In the table at the top only: which of the reader's lists the stock is in. A long name is cut with its end
@@ -324,6 +373,10 @@
 
 <ng-template #signalCellTemplate let-templateData="templateData">
   <app-signal-cell [signal]="templateData.signal" [noVerdict]="templateData.noVerdict" [losing]="templateData.losing"></app-signal-cell>
+</ng-template>
+
+<ng-template #testedChecksCellTemplate let-templateData="templateData">
+  <app-tested-checks-cell [checks]="templateData.checks"></app-tested-checks-cell>
 </ng-template>
 
 <ng-template #earningsDateCellTemplate let-templateData="templateData">

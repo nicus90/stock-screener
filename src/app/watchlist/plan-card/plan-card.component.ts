@@ -3,13 +3,17 @@ import {NgForOf, NgIf} from "@angular/common";
 import {MatTooltipModule} from "@angular/material/tooltip";
 import {asks, PlanItem, PlanStep, saidInRows, StepKind, toDoVerbs} from "../plan";
 import {testedStrip} from "../tested-strip";
-import {COULD_ADD} from "../recommendations";
+import {MOVE_TITLE} from "../buy-move/move-view";
 
 /** How the line about what changed starts on a day nothing did (whats-new.ts writes it). */
 const NOTHING_CHANGED = 'Nothing changed';
 
-/** The box's name as the plan's sentences write it: in quotes. */
-const BOX_NAME = `"${COULD_ADD}"`;
+/** The boxes a sentence can name, as the plan's sentences write them (in quotes), and where each name leads. */
+type Box = 'buy-move';
+const BOX_NAMES: [string, Box][] = [[`"${MOVE_TITLE}"`, 'buy-move']];
+
+/** A piece of a step's sentence: plain words, or a box's name that leads to that box. */
+export type SentencePart = { text: string, box?: Box };
 
 /**
  * The lines of "Your plan today": the tested plan applied to the portfolio being shown. They are not a box of
@@ -36,6 +40,16 @@ export class PlanCardComponent {
   /** Prices are still arriving. Until every list has loaded the steps are not shown: half the prices give a wrong plan. */
   @Input() loading = false;
   /**
+   * Which of the plan's lines this placement shows, by the kind of their step; every line when not given. The
+   * Portfolio view places the lines three times, each beside what it is about (the owner, 2026-11-29: "a clean view
+   * of the portfolio - no noise"): what the settings lack in the bar, the steps about holdings over "What you own",
+   * the notes on buying under "This week's buy". A placement with `only` has no lead of its own, says nothing while
+   * it has no line, and leaves out the line about what changed on a day nothing did.
+   */
+  @Input() only?: StepKind[];
+  /** Whether this placement ends with what the plan did in its test (the strip of tested figures). */
+  @Input() record = true;
+  /**
    * What stands in place of the plan when it cannot be worked out (no price arrived; the saved portfolios could
    * not be read): a sentence, with "Try again" under it. Empty otherwise.
    */
@@ -46,8 +60,8 @@ export class PlanCardComponent {
   @Output() open = new EventEmitter<string>();
   /** Show how the plan was tested (the box at the bottom of the page). */
   @Output() tests = new EventEmitter<void>();
-  /** Show the "Could add" box, which the BUY line points to: on a laptop it is two screens down. */
-  @Output() couldAdd = new EventEmitter<void>();
+  /** Show "This week's buy", which the BUY line names beside "Could add" (a review, 2026-11-29: only one was a way there). */
+  @Output() buyMove = new EventEmitter<void>();
 
   /**
    * What the plan did in its test, as figures with their names: the same strip as the Watchlist shows (the newest
@@ -64,7 +78,14 @@ export class PlanCardComponent {
 
   /** The lines to show: none while prices are still arriving, and never the steps the table says row by row. */
   get shownSteps(): PlanStep[] {
-    return this.loading ? [] : this.steps.filter(step => !saidInRows(step));
+    const only = this.only;
+    return this.loading ? [] : this.steps.filter(step => !saidInRows(step)
+      && (!only || (only.includes(step.kind) && this.newsOf(step) !== 'unchanged')));
+  }
+
+  /** A placement of some of the lines: no lead, no "working", no sentence for an empty plan; the page says those once. */
+  get partial(): boolean {
+    return !!this.only;
   }
 
   /**
@@ -115,13 +136,47 @@ export class PlanCardComponent {
   }
 
   /**
-   * A step's sentence in three parts when it names the "Could add" box in quotes: what stands before the name, the
-   * name as written, and what follows. The page shows the name as a jump to that box; the sentence reads the same.
+   * A step's sentence in parts when it names a box in quotes ("Could add", "This week's buy"): the words between, and each
+   * name as written. The page shows a name as a jump to its box; the sentence reads the same. The parts of a sentence
+   * are kept, so the page keeps the nodes it drew for them (built anew, nothing in them could be clicked).
    */
-  boxNamedIn(step: PlanStep): { before: string, name: string, after: string } | null {
-    const at = step.text.indexOf(BOX_NAME);
-    return at < 0 ? null : {before: step.text.slice(0, at), name: BOX_NAME, after: step.text.slice(at + BOX_NAME.length)};
+  boxesNamedIn(step: PlanStep): SentencePart[] | null {
+    const kept = this.parts.get(step.text);
+    if (kept !== undefined) {
+      return kept;
+    }
+    const parts: SentencePart[] = [];
+    let rest = step.text;
+    for (;;) {
+      const next = BOX_NAMES.map(([name, box]) => ({name, box, at: rest.indexOf(name)})).filter(it => it.at >= 0)
+        .sort((a, b) => a.at - b.at)[0];
+      if (!next) {
+        break;
+      }
+      if (next.at > 0) {
+        parts.push({text: rest.slice(0, next.at)});
+      }
+      parts.push({text: next.name, box: next.box});
+      rest = rest.slice(next.at + next.name.length);
+    }
+    if (rest) {
+      parts.push({text: rest});
+    }
+    const found = parts.some(it => it.box) ? parts : null;
+    this.parts.set(step.text, found);
+    return found;
   }
+
+  /** A box's name pressed: the page brings that box into view. */
+  goTo(box: Box): void {
+    this.buyMove.emit();
+  }
+
+  trackByPart(index: number, part: SentencePart): string {
+    return `${index} ${part.text}`;
+  }
+
+  private readonly parts = new Map<string, SentencePart[] | null>();
 
   trackByKind(_: number, step: PlanStep): string {
     return step.kind;

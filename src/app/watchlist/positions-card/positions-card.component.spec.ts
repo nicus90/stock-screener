@@ -2,7 +2,7 @@ import {Component} from "@angular/core";
 import {fakeAsync, flush, TestBed, tick} from "@angular/core/testing";
 import {By} from "@angular/platform-browser";
 import {MatTooltip} from "@angular/material/tooltip";
-import {BookNotice, PortfolioSettings, PositionsCardComponent} from "./positions-card.component";
+import {BookNotice, PortfolioSettings, PositionsCardComponent, SavedIn} from "./positions-card.component";
 import {SortColumn} from "../position-sort";
 import {PortfolioBook} from "../portfolio-book";
 import {PositionRow, Reserve} from "../portfolio-view";
@@ -16,7 +16,10 @@ import {HttpTestingController, provideHttpClientTesting} from "@angular/common/h
 import {of} from "rxjs";
 import {MicrosoftMoneyService, Stock} from "../../api/microsoft-money.service";
 import {PortfolioAiService} from "../portfolio-ai.service";
-import {NO_AI_STATE, Reading, STANDS_TITLE} from "../portfolio-ai";
+import {AI_COLUMN, NO_AI_STATE, Reading, STANDS_TITLE} from "../portfolio-ai";
+import {NO_GROUPS, TiedGroups} from "../tied-groups";
+import {OneAsk} from "../one-ask";
+import {BrokerSettings} from "../broker/broker.service";
 import {makeStock, reportedQuarters, weeklyPattern} from "../testing/fixtures";
 
 /** The AI's service as the page has it, with no network: the test answers what it asks. */
@@ -67,10 +70,12 @@ describe('PositionsCardComponent: a limit that reads like dollars typed into the
 
   it('says what a limit of a quarter or more comes to, and what to enter for that many dollars', () => {
     const worth = withLimit(50).view.portfolioValue!;
-    expect(withLimit(50).limitWarning).toBe(`50% is ${money(worth / 2)}: you would accept to lose half of this portfolio or more on one stock. ` +
-      `The limit is a share of it: if you meant $50, enter ${Number((50 / worth * 100).toPrecision(2))}.`);
-    expect(withLimit(25).limitWarning).toContain('a quarter of this portfolio or more on one stock');
-    expect(withLimit(100).limitWarning).toContain('all of this portfolio on one stock');
+    expect(withLimit(50).limitWarning).toBe(`50% means you accept losing ${money(worth / 2)} on one stock: half the portfolio. ` +
+      `Meant $50? Enter ${Number((50 / worth * 100).toPrecision(3))}.`);
+    expect(withLimit(25).limitWarning).toContain('on one stock: a quarter of the portfolio.');
+    expect(withLimit(30).limitWarning).toContain('on one stock: over a quarter of the portfolio.');
+    expect(withLimit(60).limitWarning).toContain('on one stock: over half the portfolio.');
+    expect(withLimit(100).limitWarning).toContain('on one stock: the whole portfolio.');
   });
 
   it('says nothing for a limit under a quarter, or for the starting value', () => {
@@ -90,9 +95,27 @@ describe('PositionsCardComponent, in everyday words', () => {
   // NVDA: 60 shares, worth 5,400 (cost 6,000). AMD: 10 shares, worth 900 (cost 1,000).
   const nvda = row('NVDA', {shares: 60}), amd = row('AMD');
 
+  const pairs = (facts: { label: string, value: string }[]) => facts.map(it => [it.label, it.value]);
+
   it('sums the portfolio up: how many stocks, what they are worth and the result since they were bought', () => {
-    expect(cardWith([nvda, amd]).headline).toBe('2 stocks · worth $6,300 · −$700 (−10.0%) since bought');
-    expect(cardWith([amd]).headline).toBe('1 stock · worth $900 · −$100 (−10.0%) since bought');
+    expect(pairs(cardWith([nvda, amd]).worthFacts)).toEqual([['2 stocks', '$6,300'], ['Since bought', '−$700 (−10.0%)']]);
+    expect(pairs(cardWith([amd]).worthFacts)).toEqual([['1 stock', '$900'], ['Since bought', '−$100 (−10.0%)']]);
+  });
+
+  // The portfolio was said twice with two worths: "worth $15,000" beside "What you own" and "Worth with cash $20,000"
+  // under the fields (the owner's picture, 2026-11-29). Once now: what it is all worth, then its two parts.
+  it('says the worth once, with the cash: the whole, then the stocks and the cash as parts of it', () => {
+    const card = cardWith([nvda, amd], {cash: 500});
+    expect(pairs(card.worthFacts)).toEqual([
+      ['Worth', '$40,000'], ['2 stocks', '$6,300 (16%)'], ['Cash', '$500 (1%)'], ['Since bought', '−$700 (−10.0%)'],
+    ]);
+    expect(card.worthFacts[0].tip).toBe(card.cashText);
+    expect(card.worthFacts.find(it => it.label === 'Since bought')!.tone).toBe('loss');
+    // The same split drawn as a thin bar beside the figures: the stocks' part, then the cash's.
+    expect(card.split).toEqual({stocks: 6300 / 40000 * 100, cash: 500 / 40000 * 100});
+    expect(cardWith([nvda, amd]).split).withContext('no cash: nothing to split').toBeUndefined();
+    card.unvalued = true;
+    expect(pairs(card.worthFacts)).withContext('no price arrived: only how many').toEqual([]);
   });
 
   // The one figure that says whether owning these stocks paid more than simply owning the market. The sentences
@@ -100,10 +123,10 @@ describe('PositionsCardComponent, in everyday words', () => {
   it('says what the same money would have made in the market on the same days, and how far the stocks are from it', () => {
     // Each: 10 shares bought at 100 on Aug 13 (100 days ago), at 90 now: −$100. The market went from 500 to 520: +$40.
     const card = cardWith([dated('NVDA'), dated('AMD')]);
-    expect(card.headline).toBe('2 stocks · worth $1,800 · −$200 (−10.0%) since bought');
+    expect(pairs(card.worthFacts)).toEqual([['2 stocks', '$1,800'], ['Since bought', '−$200 (−10.0%)']]);
     expect(card.marketLines).toEqual([
       'The same money in the market on the same days: +$80 (+4.0%). Your stocks are $280 behind it.',
-      'Too early to mean much: on average this money has been in for 14 weeks. The tests looked at 6 months.',
+      'Too early to tell: on average this money has been in for 14 weeks. The tests looked at 6 months.',
     ]);
     expect(cardWith([nvda, amd]).marketLines).withContext('no purchase date, so nothing to compare').toEqual([]);
     expect(cardWith([]).marketLines).toEqual([]);
@@ -114,7 +137,7 @@ describe('PositionsCardComponent, in everyday words', () => {
   it('gives that comparison as figures for the place beside the headline', () => {
     const card = cardWith([dated('NVDA'), dated('AMD')]);
     expect(card.ownFacts.map(it => [it.label, it.value])).toEqual([
-      ['Against the market', '$280 behind'], ['Money in for', '14 weeks: too early to mean much'],
+      ['Behind the market', '$280'], ['Held', '14 weeks: too early to tell'],
     ]);
     expect(card.ownFacts.map(it => it.tip)).toEqual(card.marketLines);
     expect(cardWith([]).ownFacts).toEqual([]);
@@ -124,24 +147,23 @@ describe('PositionsCardComponent, in everyday words', () => {
   // hands in (worked out from the year of prices it loads).
   it('sets how far the stocks are one bet beside the headline too, after the comparison with the market', () => {
     const card = cardWith([dated('NVDA'), dated('AMD')]);
-    card.bet = [{label: 'Most money in', value: 'Technology, both stocks', tip: 'Both of your stocks are in Technology.'}, {label: 'Moved like', value: 'one bet'}];
-    expect(card.ownFacts.map(it => it.label)).toEqual(['Against the market', 'Money in for', 'Most money in', 'Moved like']);
-    expect(cardWith([nvda, amd]).ownFacts.map(it => it.label)).withContext('none handed in').toEqual(['Against the market']);
+    card.bet = [{label: 'Biggest sector', value: 'Technology, both stocks', tip: 'Both of your stocks are in Technology.'}, {label: 'Moved like', value: 'one stock, not 2'}];
+    expect(card.ownFacts.map(it => it.label)).toEqual(['Behind the market', 'Held', 'Biggest sector', 'Moved like']);
+    expect(cardWith([nvda, amd]).ownFacts.map(it => it.label)).withContext('none handed in').toEqual(['Compared with the market']);
   });
 
   it('says in that place what the comparison needs, while no stock has a purchase date', () => {
     const card = cardWith([nvda, amd]);
-    expect(card.ownFacts).toEqual([{label: 'Against the market', value: 'needs a purchase date', tip: card.undatedText}]);
-    expect(cardWith([dated('NVDA'), amd]).ownFacts[0].label).withContext('one can be compared: the figure is about it').toBe('Against the market, 1 of 2 stocks');
+    expect(card.ownFacts).toEqual([{label: 'Compared with the market', value: 'needs a purchase date', tip: card.undatedText}]);
+    expect(cardWith([dated('NVDA'), amd]).ownFacts[0].label).withContext('one can be compared: the figure is about it').toBe('Behind the market, 1 of 2 stocks');
   });
 
   // The two cases of all the marked stocks at once were two sentences beside the table: they are the sums of two
   // of its columns, so they are a row at its foot.
   it('adds the two cases of the marked stocks up for a row at the foot of the table, from two of them', () => {
     const card = cardWith([nvda, amd]);
-    // NVDA and AMD are worth 5,400 and 900: the typical one of their kind ended at +2.4%, which is 151.20 together.
     expect(card.totals).toEqual({
-      label: 'Both marked DIP BUY at once', bad: '−$2,583', share: '6.5% of this portfolio', typical: '+$151', good: '+$5,355',
+      label: 'Both marked DIP BUY at once', bad: '−$2,583', share: '6.5% of this portfolio', good: '+$5,355',
       tip: card.togetherLines.join(' '),
     });
     expect(cardWith([nvda, amd, row('ARM')]).totals!.label).toBe('All 3 marked DIP BUY at once');
@@ -149,13 +171,11 @@ describe('PositionsCardComponent, in everyday words', () => {
     expect(cardWith([row('SPCX', {marked: false})]).totals).toBeUndefined();
   });
 
-  it('gives what the entries come to as figures under the fields: the worth with cash, the cash share, the limit in dollars', () => {
+  // The worth with its cash is said once, beside "What you own" (above); under the fields, what they come to.
+  it('gives what the entries come to as figures under the fields: the limit in dollars', () => {
     const card = cardWith([row('NVDA', {shares: 60})], {cash: 500});
-    const share = /the cash is ([\d.]+%) of it/.exec(card.cashText)![1];
-    expect(card.settingFacts.map(it => [it.label, it.value])).toEqual([
-      ['Worth with cash', '$40,000'], ['In cash', share], ['Most I can lose on one stock', '$800'],
-    ]);
-    expect(card.settingFacts.map(it => it.tip)).toEqual([card.cashText, card.cashText, card.limitText]);
+    expect(card.settingFacts.map(it => [it.label, it.value])).toEqual([['Most I can lose on one stock', '$800']]);
+    expect(card.settingFacts.map(it => it.tip)).toEqual([card.limitText]);
     expect(cardWith([row('NVDA', {shares: 60})], {cash: 500, starting: true}).settingFacts.map(it => it.value))
       .withContext('a limit the user did not set is named as the starting value').toContain('$800 (starting value, 2%)');
     expect(cardWith([row('NVDA', {shares: 60})]).settingFacts.map(it => it.label)).withContext('no cash entered').toEqual(['Most I can lose on one stock']);
@@ -208,7 +228,7 @@ describe('PositionsCardComponent, in everyday words', () => {
   // field is for, as the limit's sentence does while the limit is the app's starting one.
   it('says what the third field is for while it is empty, once the portfolio is worth something', () => {
     expect(cardWith([nvda], {cash: 5000}).reserveText).toBe(
-      'No share is set to keep outside stocks. Enter one under "Keep outside stocks" to have the plan and the split in "Could add" leave it in cash.');
+      'No share is set to keep outside stocks. Enter one under "Keep outside stocks" to have the plan and "This week\'s buy" leave it in cash.');
     const worthless = cardWith([]);
     worthless.view = {...worthless.view, portfolioValue: undefined};
     expect(worthless.reserveText).withContext('nothing to take a share of yet').toBe('');
@@ -248,14 +268,19 @@ describe('PositionsCardComponent, in everyday words', () => {
 
   it('explains the cash: that it counts toward what the portfolio is worth, and that the plan\'s sizes do not depend on it', () => {
     expect(new PositionsCardComponent().cashTooltip).toBe(
-      'The cash in this account. The portfolio is worth your stocks at today\'s prices plus this cash. ' +
+      'The cash in this account. The portfolio is worth your stocks at today\'s prices plus this cash ' +
+      '(and, on the portfolio Alpaca keeps, the money set aside for buys that wait there). ' +
       'The sizes in the plan are shares of that worth; they do not depend on how much of it is cash.');
   });
 
   it('explains the limit, with the value the plan starts from', () => {
+    // Blind review 62: the Buy plan's own loss setting stood beside this one with nothing to tell them apart. That
+    // box is gone (2026-11-29); the setting is "This week's buy"'s, under its own name there.
     expect(new PositionsCardComponent().limitTooltip).toBe(
       'The most you are willing to lose on one stock in a bad half-year, as a share of this portfolio. ' +
-      'Until you enter your own number the plan starts from 10.');
+      'Until you enter your own number the plan starts from 10. "This week\'s buy" has its own "Loss budget": ' +
+      'what its picks together may lose.');
+    expect(new PositionsCardComponent().limitTooltip.split(/\s+/).length).toBeLessThanOrEqual(50);
   });
 
   // The sentence stands beside the two fields, so it names the field to fill in rather than saying "above".
@@ -275,7 +300,7 @@ describe('PositionsCardComponent, in everyday words', () => {
     expect(card.stockTip(nvda)).toBe('Nvidia Corp');
     card.onStockFocus(nvda, keyboard);
     expect(card.stockTip(nvda)).toBe([
-      'Nvidia Corp', card.planTooltip(nvda), `Bad case: ${card.badCaseTooltip(nvda)}`, `Typical: ${card.typicalCaseTooltip(nvda)}`,
+      'Nvidia Corp', card.planTooltip(nvda), `Bad case: ${card.badCaseTooltip(nvda)}`,
       `Good case: ${card.goodCaseTooltip(nvda)}`,
     ].join('\n'));
     expect(card.stockTip(amd)).withContext('another row').toBe('');
@@ -301,10 +326,11 @@ describe('PositionsCardComponent, in everyday words', () => {
     expect(card.badCaseTooltip(nvda)).withContext('nothing about the limit').toBe(
       'In tests, 1 in 10 stocks like this lost 41% or more after 6 months. Here that would be the amount shown (5.5% of this portfolio).');
     const values = new Map(card.settingFacts.map(it => [it.label, it.value]));
-    expect(values.get('Worth with cash')).toMatch(/^\$[\d,]+ \(without AMZN\)$/);
-    expect(values.get('In cash')).withContext('a share of the same worth').toMatch(/^\d+\.\d% \(without AMZN\)$/);
-    expect(card.headline).withContext('the worth at the top too').toMatch(/ · worth \$[\d,]+ \(without AMZN\) · /);
-    expect(cardWith([nvda], {cash: 500}).headline).not.toContain('without');
+    const worth = new Map(card.worthFacts.map(it => [it.label, it.value]));
+    expect(worth.get('Worth')).toMatch(/^\$[\d,]+ \(without AMZN\)$/);
+    expect(worth.get('2 stocks')).withContext('a part of the same worth').toMatch(/^\$[\d,]+ \(\d+%, without AMZN\)$/);
+    expect(worth.get('Cash')).withContext('a part of the same worth').toMatch(/^\$500 \(\d+%, without AMZN\)$/);
+    expect(cardWith([nvda], {cash: 500}).worthFacts.some(it => it.value.includes('without'))).toBeFalse();
     expect(values.get('Most I can lose on one stock')).toBe('$800 (without AMZN)');
     expect(cardWith([nvda, waiting('AMZN')], {cash: 500, starting: true}).settingFacts.find(it => it.label === 'Most I can lose on one stock')!.value)
       .toBe('$800 (starting value, 2%; without AMZN)');
@@ -314,8 +340,8 @@ describe('PositionsCardComponent, in everyday words', () => {
   it('says why the bad case of a company losing money is worse than others with the same swings', () => {
     const losing = {...nvda, cases: {...nvda.cases!, lossPercent: 47, losingMoney: true as const}};
     expect(cardWith([losing]).badCaseTooltip(losing)).toContain(
-      '47% or more after 6 months. That is more than others with the same swings: the company lost money in its latest yearly report, ' +
-      'and in tests such stocks did worse in a bad half-year. Here that would be');
+      '47% or more after 6 months. More than others with the same swings: losing money in its latest yearly report made a bad ' +
+      'half-year worse in tests. Here that would be');
   });
 
   it('explains a bad case as what 1 in 10 such stocks did, and says how it stands against the limit', () => {
@@ -324,7 +350,7 @@ describe('PositionsCardComponent, in everyday words', () => {
     // AMD: 10 shares at 90, so 900: a bad case of 41% is 369 and a good one of 85% is 765. A small holding has
     // cases under 100 dollars: whole dollars there too, so the column is one precision from top to bottom.
     const small = row('AMD', {shares: 1});
-    expect([card.badCase(small), card.typicalCase(small), card.goodCase(small)]).toEqual(['−$37', '+$2', '+$77']);
+    expect([card.badCase(small), card.goodCase(small)]).toEqual(['−$37', '+$77']);
     expect(card.badCaseTooltip(nvda)).toBe(
       'In tests, 1 in 10 stocks like this lost 41% or more after 6 months. Here that would be the amount shown ' +
       '(5.5% of this portfolio), which is over your limit of $800.');
@@ -350,18 +376,11 @@ describe('PositionsCardComponent, in everyday words', () => {
     expect(cardWith([row('SPCX', {marked: false})]).togetherLines).toEqual([]);
   });
 
-  // The typical result has a column of its own between the two cases, as in "Could add" (the owner's word, after a
-  // review found that a bad and a good case side by side read as an upside twice the downside).
-  it('explains a good case the same way, and the typical result between the two in its own column', () => {
+  // A "Typical" column stood between the two cases until the owner found it made no sense (2026-11-29: "worst and
+  // best case should be sufficient").
+  it('explains a good case the same way', () => {
     expect(cardWith([nvda]).goodCaseTooltip(nvda)).toBe(
       'In tests, 1 in 10 stocks like this gained 85% or more after 6 months. Here that would be the amount shown.');
-    // NVDA: 60 shares at 90, so 5,400: the typical one of its kind ended at +2.4%, which is 129.60.
-    expect(cardWith([nvda]).typicalCase(nvda)).toBe('+$130');
-    expect(cardWith([nvda]).typicalCaseTooltip(nvda)).toBe(
-      'In tests, the typical stock like this ended at +2.4% after 6 months: half did better, half worse. Here that would be the amount shown.');
-    const fund = row('SPCX', {marked: false});
-    expect([cardWith([fund]).typicalCase(fund), cardWith([fund]).typicalCaseTooltip(fund)])
-      .toEqual(['—', 'Only stocks marked DIP BUY were measured in the tests; this one is not marked now.']);
   });
 
   it('says why a stock that is not marked DIP BUY has no bad or good case', () => {
@@ -467,17 +486,18 @@ describe('PositionsCardComponent: what the plan says about each stock', () => {
   const step = (kind: PlanStep['kind'], verb: string, text: string, items: PlanStep['items']): PlanStep => ({kind, verb, text, why: 'Why.', items});
   const nvda = row('NVDA', {shares: 60}), amd = row('AMD'), amzn = row('AMZN', {marked: false});
   const card = cardWith([nvda, amd, amzn]);
-  card.plan = [
+  const steps: PlanStep[] = [
     step('trim', 'SELL SOME', 'This stock could lose more than your $800 limit. Keep only the amount shown.', [{symbol: 'NVDA', label: 'keep $1,951'}]),
     // The line about buying lists no stock: one that is not owned is a row of "Could add", and what can be added to
     // one that is owned is said in that stock's own row here.
     {
-      kind: 'buy', verb: 'BUY', text: '1 stock could be added: see "Could add" for its size.', why: 'Why.', items: [],
+      kind: 'buy', verb: 'BUY', text: '1 stock could be added: see "This week\'s buy".', why: 'Why.', items: [],
       inRows: [{symbol: 'AMD', label: 'add 2.6% ($1,051)'}],
     },
     step('hold', 'KEEP', 'Keep this one for 6 months. In tests, selling early, up or down, paid less.', [{symbol: 'AMD'}]),
     step('outside', 'NO OPINION', 'The plan does not cover this stock.', [{symbol: 'AMZN'}]),
   ];
+  card.plan = steps;
 
   it('names the step each holding is under, with its amount when it has one', () => {
     expect([nvda, amd, amzn].map(it => card.planOf(it)?.verb)).toEqual(['SELL SOME', 'KEEP', 'NO OPINION']);
@@ -497,6 +517,18 @@ describe('PositionsCardComponent: what the plan says about each stock', () => {
       'KEEP: Keep this one for 6 months. In tests, selling early, up or down, paid less.\n' +
       'BUY: You own less of this stock than the size the plan gives it. This is how much more you could buy to bring it up to that size.');
     expect(card.planTooltip(amzn)).toBe('NO OPINION: The plan does not cover this stock.');
+  });
+
+  // A review (2026-11-29) found "add $1,281" in rows of stocks the Buy plan left out. Where "This week's buy" and the
+  // plan disagree, the row says what the move does, and why at the pointer.
+  it('says what this week\'s buy does with a stock where it and the plan disagree, with the move\'s reason at the pointer', () => {
+    const noted = cardWith([nvda, amd, amzn]);
+    noted.plan = steps;
+    expect(noted.moveNote(amd)).toBe('');
+    noted.moveNotes = {AMD: {text: 'not this week', tip: 'This week\'s buy leaves AMD out. The Watchlist\'s AI says wait.'}};
+    expect(noted.moveNote(amd)).toBe('not this week');
+    expect(noted.planTooltip(amd).split('\n').pop()).toBe('This week\'s buy leaves AMD out. The Watchlist\'s AI says wait.');
+    expect(noted.moveNote(nvda)).toBe('');
   });
 
   it('shows nothing for a stock until the plan is worked out: every price has to load first', () => {
@@ -528,7 +560,7 @@ describe('PositionsCardComponent: what the plan says about each stock', () => {
   template: `
     <app-positions-card [book]="book" [portfolio]="card.portfolio" [view]="card.view" [plan]="plan" [toDo]="toDo" [savedIn]="savedIn"
                         [loading]="loading"
-                        [allColumns]="allColumns" [names]="names" [stocks]="stocks" (allColumnsChange)="asked.push($event)"
+                        [allColumns]="allColumns" [names]="names" [stocks]="stocks" [tied]="tied" (allColumnsChange)="asked.push($event)"
                         [notice]="notice" (remove)="removed.push($event)" (undo)="undone = undone + 1">
       <p class="lines">The plan's lines.</p>
     </app-positions-card>`,
@@ -549,6 +581,8 @@ class PageWithTheBox {
   names: Record<string, string> = {};
   /** The page's stocks by symbol: none unless a test hands some in. */
   stocks: ReadonlyMap<string, Stock> = new Map();
+  /** Which stocks moved together: none unless a test hands some in. */
+  tied: TiedGroups = NO_GROUPS;
   /** What the box asked for with its choice of columns. */
   asked: boolean[] = [];
   /** The page's notice of the last change, and what the box asked to remove or undo. */
@@ -556,7 +590,7 @@ class PageWithTheBox {
   removed: string[] = [];
   undone = 0;
   plan: PlanStep[] = [
-    {kind: 'buy', verb: 'BUY', text: '1 stock could be added: see "Could add" for its size.', why: 'Why.', items: []},
+    {kind: 'buy', verb: 'BUY', text: '1 stock could be added: see "This week\'s buy".', why: 'Why.', items: []},
     {kind: 'hold', verb: 'KEEP', text: 'Keep this one for 6 months. In tests, selling early, up or down, paid less.', why: 'Why.', items: [{symbol: 'AMD'}]},
     {kind: 'outside', verb: 'NO OPINION', text: 'The plan does not cover this stock.', why: 'Why.', items: [{symbol: 'AMZN'}]},
   ];
@@ -586,17 +620,29 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     expect(el.querySelector('mat-card .lines')).withContext('the lines are inside the box').not.toBeNull();
   });
 
-  it('says on each portfolio\'s button what its plan expects there', () => {
+  // Not on the button of the portfolio shown: the plan's own "To do today" says the same just above it (a review of
+  // the page's words, 2026-11-28). The others' buttons say it, to be read without opening them.
+  it('says on each other portfolio\'s button what its plan expects there', () => {
     const names = (el: HTMLElement) => Array.from(el.querySelectorAll('.names .name')).map(text);
-    expect(names(shown())).toEqual(['Brokerage · to do: SELL SOME, BUY', 'Retirement · to do: BUY']);
-    expect(names(shown(page => page.toDo = {p1: [], p2: ['BUY']}))).toEqual(['Brokerage', 'Retirement · to do: BUY']);
+    expect(names(shown())).toEqual(['Brokerage · to do: SELL SOME, BUY', 'Retirement']);
+    expect(names(shown(page => page.toDo = {p1: [], p2: ['BUY']}))).toEqual(['Brokerage', 'Retirement']);
+    expect(names(shown(page => page.book = {...page.book, active: 'p1'}))).toEqual(['Brokerage', 'Retirement · to do: BUY']);
   });
 
-  it('sums the holdings up beside "What you own", not beside the box\'s title', () => {
+  const figuresOf = (el: Element | null | undefined) =>
+    Array.from(el?.querySelectorAll('dl.facts > div') ?? []).map(it => [text(it.querySelector('dt')), text(it.querySelector('dd'))]);
+
+  it('sums the holdings up beside "What you own", not beside the box\'s title: the worth once, with its two parts', () => {
     const el = shown();
     const own = el.querySelector('h3')?.parentElement;
-    expect(text(own?.querySelector('.headline'))).toBe('2 stocks · worth $1,800 · −$200 (−10.0%) since bought');
-    expect(el.querySelector('h2')?.parentElement?.querySelector('.headline')).toBeNull();
+    expect(figuresOf(own).slice(0, 4)).toEqual([['Worth', '$40,000'], ['2 stocks', '$1,800 (5%)'], ['Cash', '$500 (1%)'], ['Since bought', '−$200 (−10.0%)']]);
+    expect(el.querySelector('h2')?.parentElement?.querySelector('.own-facts')).toBeNull();
+    // The split drawn beside them: two parts as wide as their shares, each with its swatch on its figure's name.
+    const parts = Array.from(own!.querySelectorAll<HTMLElement>('.split > i'));
+    expect(parts.map(it => it.className)).toEqual(['stocks', 'cash']);
+    expect(own!.querySelector('.split')!.getAttribute('aria-hidden')).withContext('the figures say it in words').toBe('true');
+    expect(Array.from(own!.querySelectorAll('dt .swatch')).map(it => Array.from(it.classList).filter(name => name !== 'swatch'))).toEqual([['stocks'], ['cash']]);
+    expect(shown(page => page.card = cardWith([row('AMD')])).querySelector('.split')).withContext('no cash').toBeNull();
   });
 
   describe('an entry in the cash or the limit field', () => {
@@ -669,7 +715,7 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
       const box = TestBed.createComponent(PageWithTheBox).debugElement.query(By.directive(PositionsCardComponent)).componentInstance as PositionsCardComponent;
       expect(box.keepTooltip).toBe(
         'The share of this portfolio you want to keep in cash, whatever the plan offers: cash is the part that cannot fall with your ' +
-        'stocks. The plan says when you are under it, and the split in "Could add" leaves that money unspent. Leave it empty to keep ' +
+        'stocks. The plan says when you are under it, and "This week\'s buy" leaves that money unspent. Leave it empty to keep ' +
         'nothing back.');
     });
 
@@ -726,11 +772,12 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
       });
 
       it('says what it is for where the pointer or the keyboard rests on it', () => {
+        // A review of the page's words (2026-11-28): 84 words at the pointer.
         expect(box().card.profitTooltip).toBe(
-          'A level of your own for taking a profit on a stock you bought as a DIP BUY, in its first 6 months. Once such a stock is up ' +
-          'that much on what you paid, the plan says so, and for the others it gives the price of a sell order at that level. In a ' +
-          'test, selling there made a loss rarer and gave less on average than keeping, so the plan still says KEEP. Leave it at ' +
-          '"no level" to have neither.');
+          'Your own level for taking a profit on a DIP BUY in its first 6 months: once it is up that much, the plan says so, with ' +
+          'a sell order\'s price. Tested: selling there made a loss rarer but gave less on average than keeping; the plan still ' +
+          'says KEEP.');
+        expect(box().card.profitTooltip.split(/\s+/).length).toBeLessThanOrEqual(50);
       });
 
       it('saves the level with the other settings, and "no level" as none', () => {
@@ -829,10 +876,10 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     });
   });
 
-  // What the stocks are worth and the result so far are what the eye looks for in that sentence.
-  it('sets the headline\'s two figures stronger than its words, the result in the colour of a gain or a loss', () => {
-    const figures = Array.from(shown().querySelectorAll('.headline strong')).map(it => [text(it), it.className]);
-    expect(figures).toEqual([['$1,800', ''], ['−$200 (−10.0%)', 'loss']]);
+  // What the stocks are worth and the result so far are what the eye looks for there.
+  it('sets the result in the colour of a gain or a loss', () => {
+    const since = Array.from(shown().querySelectorAll('.own-facts > div')).find(it => text(it.querySelector('dt')) === 'Since bought')!;
+    expect(since.querySelector('dd')!.classList).toContain('loss');
   });
 
   // On a day no price arrives the holdings are listed from what is recorded. The cash alone must not be called
@@ -852,21 +899,68 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     expect(Array.from(today.children).map(part => part.className)).toEqual(['plan-lines', 'figures']);
     expect(today.querySelector('.plan-lines .lines')).withContext('the lines handed in by the page').not.toBeNull();
     expect(Array.from(today.querySelectorAll('.figures dl.facts dt')).map(text)).withContext('what the entries come to stays with the fields, as figures')
-      .toEqual(['Worth with cash', 'In cash', 'Most I can lose on one stock']);
+      .toEqual(['Most I can lose on one stock']);
     expect(today.querySelector('.figures p.budget')).withContext('and no sentence under the fields').toBeNull();
   });
 
   it('puts the comparison with the market beside that headline as figures, and its sentences with the explanations', () => {
     const el = shown(page => page.card = cardWith([dated('AMD'), dated('AMZN')]));
-    const figures = Array.from(el.querySelectorAll('.own dl.facts > div')).map(it => [text(it.querySelector('dt')), text(it.querySelector('dd'))]);
-    expect(figures).toEqual([['Against the market', '$280 behind'], ['Money in for', '14 weeks: too early to mean much']]);
+    expect(figuresOf(el.querySelector('.own'))).toEqual([
+      ['2 stocks', '$1,800'], ['Since bought', '−$200 (−10.0%)'], ['Behind the market', '$280'], ['Held', '14 weeks: too early to tell'],
+    ]);
     const lines = Array.from(el.querySelectorAll('p.market'));
     expect(lines.map(text)).toEqual([
       'The same money in the market on the same days: +$80 (+4.0%). Your stocks are $280 behind it.',
-      'Too early to mean much: on average this money has been in for 14 weeks. The tests looked at 6 months.',
+      'Too early to tell: on average this money has been in for 14 weeks. The tests looked at 6 months.',
     ]);
     expect(lines.every(line => !!line.closest('.about-body'))).withContext('the sentences are behind the one control').toBeTrue();
-    expect(Array.from(shown().querySelectorAll('.own dl.facts dd')).map(text)).withContext('these two have no purchase date').toEqual(['needs a purchase date']);
+    expect(Array.from(shown().querySelectorAll('.own dl.facts dd')).map(text).pop()).withContext('these two have no purchase date').toBe('needs a purchase date');
+  });
+
+  // The picture the owner sent (2026-11-29): nine stocks bought the same day, all in group A, the same "week 1 of 26"
+  // and the same "+1.3%" in nine rows. A column that says the same in every row is said once, over the table.
+  describe('a column that says the same in every row', () => {
+    const together: TiedGroups = {groups: [{letter: 'A', index: 0, symbols: ['AMD', 'AMZN', 'NVDA'], level: 0.8, sector: ''} as any], alone: [], unknown: []};
+    const headings = (el: HTMLElement) => Array.from(el.querySelectorAll('thead th')).map(text);
+    /** Bought the same day as `dated`, and marked DIP BUY: the table has its foot. */
+    const datedMarked = (symbol: string): PositionRow => {
+      const it = dated(symbol);
+      return {...it, verdict: 'DIP BUY', cases: VOLATILE, risk: riskOf(it.view, VOLATILE, LIMIT, PORTFOLIO)};
+    };
+
+    it('steps out of the table and is said once over it, under the name of its column', () => {
+      const el = shown(page => {
+        page.card = cardWith([datedMarked('AMD'), datedMarked('AMZN'), datedMarked('NVDA')]);
+        page.tied = together;
+      });
+      expect(headings(el)).not.toContain('Group');
+      expect(headings(el)).not.toContain('Held');
+      expect(headings(el)).not.toContain('Market since');
+      const same = el.querySelector('.same')!;
+      expect(text(same.querySelector('.same-title'))).toBe('The same for every stock');
+      // "Held" is beside "What you own" already, while it is early: not said twice.
+      expect(figuresOf(same)).toEqual([['Group', 'A'], ['Market since', '+4.0%']]);
+      expect(same.nextElementSibling?.classList).withContext('right over the table').toContain('table-scroll');
+      const foot = el.querySelector('tfoot tr');
+      const spans = Array.from(foot!.children).reduce((sum, cell) => sum + Number(cell.getAttribute('colspan') ?? 1), 0);
+      expect(spans).withContext('the foot still as wide as the table').toBe(headings(el).length);
+    });
+
+    it('stays a column where one row differs, and with a single holding', () => {
+      const el = shown(page => {
+        page.card = cardWith([dated('AMD'), row('AMZN', {day: '2026-10-15'})]);
+        page.tied = together;
+      });
+      expect(headings(el)).toContain('Held');
+      expect(headings(el)).toContain('Market since');
+      expect(figuresOf(el.querySelector('.same'))).toEqual([['Group', 'A']]);
+      const one = shown(page => {
+        page.card = cardWith([dated('AMD')]);
+        page.tied = together;
+      });
+      expect(headings(one)).toContain('Group');
+      expect(one.querySelector('.same')).toBeNull();
+    });
   });
 
   // The owner: "too much text and not much signal". The box had three sentences under its fields, three under the
@@ -877,7 +971,7 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     const inSight = Array.from(el.querySelectorAll('mat-card p'))
       .filter(p => !p.closest('[hidden]') && !p.classList.contains('saved') && !p.classList.contains('lines')).map(text);
     // And, by the owner's word, one quiet line about the three cases under the table that shows them.
-    expect(inSight).toEqual([CASES_LIMIT, 'Bought or sold? Click the stock\'s symbol here to record it; a first purchase is recorded with "Add" in "Could add".']);
+    expect(inSight).toEqual([CASES_LIMIT, 'Bought or sold? Click its symbol to record it. A new stock: "Add" in "This week\'s buy".']);
     const caveat = el.querySelector('p.caveat')!;
     expect(caveat.previousElementSibling?.classList.contains('table-scroll')).withContext('right under the table').toBeTrue();
     expect(shown(page => page.card = cardWith([row('SPCX', {marked: false})])).querySelector('p.caveat'))
@@ -900,7 +994,7 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     const foot = el.querySelector('table tfoot tr.together')!;
     // The share of the portfolio stands with the row's name: in the cell it made the column, and the table, wider.
     expect(text(foot.querySelector('th'))).toBe('Both marked DIP BUY at once · bad case 6.5% of this portfolio');
-    expect(Array.from(foot.querySelectorAll('td')).map(text)).toEqual(['−$2,583', '+$151', '+$5,355']);
+    expect(Array.from(foot.querySelectorAll('td')).map(text)).toEqual(['−$2,583', '+$5,355']);
     const columns = el.querySelectorAll('table thead th').length;
     const spanned = Array.from(foot.children).reduce((sum, cell) => sum + Number(cell.getAttribute('colspan') ?? 1), 0);
     expect(spanned).withContext('the row is as wide as the table').toBe(columns);
@@ -952,7 +1046,7 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     });
 
     it('on the development server, with a warning: what is entered is gone when it stops', () => {
-      expect(note('memory').words).toContain('Not saved: this is the development server. What you enter here is gone when it stops.');
+      expect(note('memory').words).toContain('Not saved: the development server forgets what you enter when it stops.');
       expect(note('memory').warns).toBeTrue();
     });
 
@@ -983,16 +1077,18 @@ describe('PositionsCardComponent, as shown: one box for a portfolio\'s plan and 
     expect(order(el)).toEqual(['Your plan today', 'names', 'lines', 'settings', 'What you own', 'saved']);
     // It sent the reader to a stock's details on the Watchlist, to "Enter what you hold". The owner had that button
     // removed from the details, so the sentence names the place that is left: the rows of "Could add".
-    expect(text(el.querySelector('.empty'))).toBe(
-      'Nothing in this portfolio yet. Record a purchase with "Add" in "Could add". Each stock you own then gets a row here: ' +
-      'how it is doing, how it compares with the market, and what a bad or a good half-year could mean for it.');
+    expect(text(el.querySelector('.empty'))).toBe('Nothing in this portfolio yet. Record a purchase with "Add" in "This week\'s buy".');
+    // What a row will show is explanation: behind "How to read this box", not in sight (nothing deleted).
+    expect(text(el.querySelector('app-about .note.rows'))).toBe(
+      'Each stock you own gets a row here: how it is doing, how it compares with the market, and what a bad or a good ' +
+      'half-year could mean for it.');
   });
 
   // Once a portfolio holds something, nothing on this view said where a purchase or a sale is recorded. A stock in
   // "Could add" is not owned yet, and its details have no form any more: its row's "Add" records the purchase.
   it('says, under the table, how to change what is recorded for a stock', () => {
-    expect(text(shown().querySelector('p.note.how'))).toBe(
-      'Bought or sold? Click the stock\'s symbol here to record it; a first purchase is recorded with "Add" in "Could add".');
+    // The one instruction in sight, said shorter (a review of the page's words, 2026-11-28).
+    expect(text(shown().querySelector('p.note.how'))).toBe('Bought or sold? Click its symbol to record it. A new stock: "Add" in "This week\'s buy".');
     expect(shown().querySelector('.holdings-main p.note.how')).withContext('with the table, not at the foot of the box').not.toBeNull();
     expect(shown(page => page.card = cardWith([])).querySelector('p.note.how')).withContext('the empty portfolio has its own sentence').toBeNull();
   });
@@ -1066,7 +1162,7 @@ describe('PositionsCardComponent, as shown: the order of the rows in "What you o
     });
     const headings: [string, SortColumn][] = [
       ['Stock', 'symbol'], ['Plan', 'plan'], ['Value', 'value'], ['Result', 'result'], ['Market since', 'market'], ['Bad case', 'bad'],
-      ['Typical', 'typical'], ['Good case', 'good'], ['Held', 'held'], ['Shares', 'shares'], ['Price paid', 'paid'], ['Price now', 'now'], ['Bought', 'bought'],
+      ['Good case', 'good'], ['Held', 'held'], ['Shares', 'shares'], ['Price paid', 'paid'], ['Price now', 'now'], ['Bought', 'bought'],
       ['% of total', 'weight'],
     ];
     headings.forEach(([label, column]) => {
@@ -1148,7 +1244,7 @@ describe('PositionsCardComponent, as shown: the order of the rows in "What you o
 describe('PositionsCardComponent, as shown: which columns "What you own" has', () => {
   beforeEach(() => TestBed.configureTestingModule({providers: AI_PROVIDERS}));
   const text = (el?: Element | null) => el?.textContent?.replace(/\s+/g, ' ').trim();
-  const KEY = ['Stock', 'Plan', 'Held', 'Value', '% of total', 'Result', 'Market since', 'Bad case', 'Typical', 'Good case'];
+  const KEY = ['Stock', 'Plan', 'Held', 'Value', '% of total', 'Result', 'Market since', 'Bad case', 'Good case'];
 
   function table(change: (page: PageWithTheBox) => void = () => undefined) {
     const fixture = TestBed.createComponent(PageWithTheBox);
@@ -1347,14 +1443,15 @@ describe('PositionsCardComponent, as shown: which columns "What you own" has', (
     expect(reach).toBeLessThanOrEqual(parseFloat(getComputedStyle(last).paddingRight));
   });
 
-  it('offers the choice beside the heading, in the words of the lists\' own choice, and tells the page what was chosen', () => {
+  // The owner, 2026-11-29, of "Key columns | All columns" beside "What you own": "the key and all columns don't make
+  // sense in the portfolio - consolidate the info and remove the buttons".
+  it('offers no choice of columns: how a stock was bought is at the pointer on its value', () => {
     const t = table();
-    expect(t.choices().map(it => [text(it), it.getAttribute('aria-pressed')])).toEqual([['Key columns', 'true'], ['All columns', 'false']]);
-    t.choices()[1].click();
-    t.fixture.detectChanges();
-    expect(t.page.asked).toEqual([true]);
-    t.choices()[1].click();
-    expect(t.page.asked).withContext('asking for what is shown already asks for nothing').toEqual([true]);
+    expect(t.choices()).toEqual([]);
+    expect(t.el.textContent).not.toContain('All columns');
+    const amd = t.box.rows.find(it => it.symbol === 'AMD')!;
+    expect(t.box.boughtTip(amd)).toMatch(/^10 shares · paid \d+\.\d\d a share · \d+\.\d\d now · bought Oct 15, 2026$/);
+    expect(t.box.boughtTip(t.box.rows.find(it => it.symbol === 'ARM')!)).not.toContain('bought');
   });
 
   it('goes back to the biggest holding first when the column the rows followed is no longer shown', () => {
@@ -1527,7 +1624,7 @@ describe('PositionsCardComponent, as shown: "Swings" and "Against", and the AI o
     expect(gap).toBeGreaterThanOrEqual(12);
   });
 
-  it('shows how much each holding swings and what speaks against it, as "Could add" does, once the page knows the stocks', () => {
+  it('shows how much each holding swings and what speaks against it, as "This week\'s buy" does, once the page knows the stocks', () => {
     const none = shown(new Map());
     expect(none.headings()).not.toContain('Swings');
     const t = shown(new Map([['AMD', swinging('AMD')]]));
@@ -1551,8 +1648,8 @@ describe('PositionsCardComponent, as shown: "Swings" and "Against", and the AI o
   };
 
   // The button goes while the AI reads ("asking"), and the keyboard's place went with it, to the top of the page. It
-  // stays in the part that answers, on its heading; what the AI says there is in its own colour, the dark gold of the
-  // star in "Could add".
+  // stays in the part that answers, on its heading; what the AI says there is in the page's ink (the owner chose "Ink"
+  // over the muted violet it had, 2026-11-29), told apart by its tag and its "AI" cap, not by a hue.
   it('keeps the keyboard on the AI\'s part when its button is pressed, and sets its heading in the AI\'s colour', () => {
     const t = shown(new Map());
     t.ai.offer('p2', () => of({portfolio: 'p2', holdings: [], candidates: [], cashShare: 5}));
@@ -1564,7 +1661,7 @@ describe('PositionsCardComponent, as shown: "Swings" and "Against", and the AI o
     t.fixture.detectChanges();
     const heading = t.el.querySelector<HTMLElement>('.ai-stands h3')!;
     expect(document.activeElement).toBe(heading);
-    expect(getComputedStyle(heading).color).toBe('rgb(107, 79, 160)');
+    expect(getComputedStyle(heading).color).toBe('rgb(31, 42, 48)');
     // Five reviews found the wait of minutes one still sentence: a dot pulses before it (still where the reader
     // asked for less motion).
     const asking = t.el.querySelector<HTMLElement>('.ai-stands .ai-asking')!;
@@ -1598,7 +1695,7 @@ describe('PositionsCardComponent, as shown: "Swings" and "Against", and the AI o
     expect(t.el.querySelector('.ai-stands .ai-waiting')).toBeNull();
   });
 
-  it('offers to ask the AI about the portfolio once "Could add" has stocks to ask with, and shows what it said', () => {
+  it('offers to ask the AI about the portfolio once "This week\'s buy" has stocks to ask with, and shows what it said', () => {
     const t = shown(new Map());
     expect(t.el.querySelector('.ai-stands')).withContext('nothing to ask with yet').toBeNull();
     t.ai.offer('p2', () => of({portfolio: 'p2', holdings: [], candidates: [], cashShare: 5}));
@@ -1628,16 +1725,370 @@ describe('PositionsCardComponent, as shown: "Swings" and "Against", and the AI o
     expect(text(t.el.querySelector('.ai-stands button.ai-ask'))).toBe('Ask again');
   });
 
+  // The owner, 2026-11-29: the portfolio section "needs to be AI native". Before it has read the portfolio, the AI's
+  // part says what it would give; then its word on each stock held is a column of the table, and a tally beside
+  // what the portfolio leans on.
+  describe('AI native: its word on each stock held', () => {
+    const HELD_READ: Reading = {...READ, held: {
+      AMZN: {word: 'WATCH', short: 'Results in two days', why: 'Its results are due Dec 1.'},
+      AMD: {word: 'FINE', short: 'Moves apart from AMZN', why: 'It balances the shop.'},
+    }};
+
+    it('says what asking gives before it has read the portfolio, with the button', () => {
+      const t = shown(new Map());
+      t.ai.offer('p2', () => of({portfolio: 'p2', holdings: [], candidates: [], cashShare: 5}));
+      t.fixture.detectChanges();
+      expect(text(t.el.querySelector('.ai-stands p.ai-invite'))).toBe('What the portfolio leans on and lacks, and a word on each stock you hold.');
+      expect(t.el.querySelector('.ai-stands button.ai-ask')!.classList).withContext('a button, not a link').toContain('mat-mdc-outlined-button');
+      t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': HELD_READ}}});
+      t.fixture.detectChanges();
+      expect(t.el.querySelector('.ai-stands p.ai-invite')).withContext('once it has answered').toBeNull();
+    });
+
+    it('is a column of its own, the last, once the AI has said a word on the stocks held', () => {
+      const t = shown(new Map());
+      expect(t.headings()).not.toContain(AI_COLUMN);
+      t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': READ}}});
+      t.fixture.detectChanges();
+      expect(t.headings()).withContext('a reading kept before it had words on the stocks held').not.toContain(AI_COLUMN);
+      t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': HELD_READ}}});
+      t.fixture.detectChanges();
+      const headings = t.headings();
+      expect(headings[headings.length - 1]).toBe(AI_COLUMN);
+      expect(t.cell('AMZN', 'td.ai-cell')).toBe('AI: watch Results in two days. Its results are due Dec 1.');
+      expect(t.cell('AMD', 'td.ai-cell .ai-word')).toBe('AI: fine');
+      const rows = Array.from(t.el.querySelectorAll('.ai-stands dl > div')).map(it => [text(it.querySelector('dt')), text(it.querySelector('dd'))]);
+      expect(rows).toEqual([['Leans on', 'Chips and shops'], ['Lacks', 'Anything defensive'], ['Your stocks', '1 watch · 1 fine']]);
+    });
+
+    it('orders the rows by it, the words that ask for attention first', () => {
+      const t = shown(new Map());
+      t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': HELD_READ}}});
+      t.fixture.detectChanges();
+      const head = Array.from(t.el.querySelectorAll<HTMLElement>('thead th')).find(th => text(th) === AI_COLUMN)!;
+      head.querySelector('button')!.click();
+      t.fixture.detectChanges();
+      const symbols = Array.from(t.el.querySelectorAll('tbody th[scope="row"] .symbol')).map(text);
+      expect(symbols).toEqual(['AMZN', 'AMD']);
+      expect(head.getAttribute('aria-sort')).toBe('descending');
+    });
+
+    it('greys its words when it was asked of other stocks', () => {
+      const t = shown(new Map());
+      t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': {...HELD_READ, holdings: ['AMD', 'NVDA']}}}});
+      t.fixture.detectChanges();
+      expect(t.el.querySelector('tbody td.ai-cell')!.classList).toContain('old');
+    });
+  });
+
   it('says when the AI was asked while the portfolio held other stocks', () => {
     const t = shown(new Map());
     t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': {...READ, holdings: ['AMD', 'NVDA']}}}});
     t.fixture.detectChanges();
-    expect(text(t.el.querySelector('.ai-stands .ai-old'))).toBe('asked when it held other stocks: its words here and in "Could add" were for those. Ask again for today\'s.');
+    expect(text(t.el.querySelector('.ai-stands .ai-old'))).toBe('asked when it held other stocks: its words here were for those. Ask again for today\'s.');
     // First under the title, before the answer: a review read the answer, and the rows' words, before the grey note.
     expect(t.el.querySelector('.ai-stands h3')!.nextElementSibling!.classList).toContain('ai-old');
     t.ai.state$.next({...NO_AI_STATE, readings: {p2: {'2026-11-21': {...READ, holdings: ['AMD']}}}});
     t.fixture.detectChanges();
     expect(text(t.el.querySelector('.ai-stands .ai-old'))).withContext('told of fewer: a price was missing, or a stock is new')
-      .toBe('asked without AMZN: its words here and in "Could add" were for those. Ask again for today\'s.');
+      .toBe('asked without AMZN: its words here were for those. Ask again for today\'s.');
+  });
+});
+
+// The Portfolio view places the box twice: the bar at its top, and "What you own" (the owner, 2026-11-29: "a clean
+// view of the portfolio - no noise ... and a clean what to buy").
+@Component({
+  standalone: true,
+  imports: [PositionsCardComponent],
+  template: `
+    <app-positions-card [part]="part" [asksAi]="asksAi" [stocks]="stocks" [book]="book" [portfolio]="card.portfolio" [view]="card.view" [plan]="plan" [toDo]="{}"
+                        [savedIn]="savedIn" [notice]="notice" [others]="others" [countWith]="countWith"
+                        [moveBudgetPercent]="budget" [ask]="ask" [todoOf]="todoOf" (countWithChange)="counted.push($event)"
+                        [brokerSettings]="brokerSettings" [brokerStale]="brokerStale" [brokerOff]="brokerOff" (brokerChange)="brokerChanges.push($event)"
+                        (moveBudget)="budgets.push($event)" (askAi)="asks = asks + 1"><h2 strip-lead class="lead">To do</h2><p class="line">A line of the plan.</p><div
+                        strip-body class="body">The head</div></app-positions-card>`,
+})
+class PageWithAPart {
+  part: 'bar' | 'own' = 'bar';
+  todoOf: Record<string, { kinds: string[], says: string }> = {};
+  brokerSettings?: BrokerSettings;
+  brokerStale = false;
+  brokerOff = false;
+  brokerChanges: Partial<BrokerSettings>[] = [];
+  asksAi = false;
+  stocks = new Map<string, Stock>();
+  plan: PlanStep[] = [];
+  savedIn: SavedIn = 'database';
+  book: PortfolioBook = {v: 2, active: 'p2', portfolios: [{v: 1, id: 'p1', name: 'Brokerage', positions: {}}, {v: 1, id: 'p2', name: 'Retirement', positions: {}}]};
+  card = cardWith([row('AMD'), row('AMZN', {marked: false})], {cash: 500});
+  notice?: BookNotice;
+  others = [{id: 'p1', name: 'Brokerage'}];
+  countWith: string[] = [];
+  budget?: number = 5;
+  ask?: OneAsk = {can: true, busy: false, label: 'Ask the AI', tip: 'A click asks.', move: true, stands: true};
+  counted: string[][] = [];
+  budgets: number[] = [];
+  asks = 0;
+}
+
+describe('PositionsCardComponent, placed as the bar and as "What you own"', () => {
+  beforeEach(() => TestBed.configureTestingModule({providers: AI_PROVIDERS}));
+  function placed(change: (page: PageWithAPart) => void = () => undefined) {
+    const fixture = TestBed.createComponent(PageWithAPart);
+    change(fixture.componentInstance);
+    fixture.detectChanges();
+    return {fixture, page: fixture.componentInstance, el: fixture.nativeElement as HTMLElement};
+  }
+  const labels = (el: HTMLElement) => Array.from(el.querySelectorAll('.settings > label > span:first-child, .settings legend')).map(it => it.textContent?.trim());
+
+  it('the bar: which portfolio and every setting once, and no table', () => {
+    const {el} = placed();
+    expect(Array.from(el.querySelectorAll('.names .name')).map(it => it.textContent?.trim())).toEqual(['Brokerage', 'Retirement']);
+    expect(labels(el)).toEqual(['Cash', 'Most I can lose on one stock', 'Keep outside stocks', 'Take a profit at', 'Loss budget', 'Also count']);
+    expect(el.querySelector('table')).toBeNull();
+    expect(el.querySelector('h2.title')).withContext('the bar has no title of its own: what the page hands in leads it').toBeNull();
+    expect(el.textContent).not.toContain('What you own');
+  });
+
+  it('"What you own" ends every row with the button that removes its holding, without a choice of columns', () => {
+    const {el} = placed(page => page.part = 'own');
+    expect(el.querySelector('.own .columns')).toBeNull();
+    expect(Array.from(el.querySelectorAll('tbody .row-actions button')).map(it => it.getAttribute('aria-label')).sort())
+      .toEqual(['Remove AMD from what you own', 'Remove AMZN from what you own']);
+  });
+
+  it('"What you own": the holdings, and none of the settings or the portfolio buttons', () => {
+    const {el} = placed(page => page.part = 'own');
+    expect(el.querySelector('h3')?.textContent).toBe('What you own');
+    expect(el.querySelector('table')).not.toBeNull();
+    expect(el.querySelector('.settings')).toBeNull();
+    expect(el.querySelector('.names')).toBeNull();
+  });
+
+  // "What you own" is a part of the view's one table now (prototype 4, 2026-11-29): the bar is the one placement of
+  // this box, and it offers the AI the question about the portfolio shown when the page tells it to.
+  it('the bar offers the question about the portfolio when told to, with the plan\'s step on each stock held', () => {
+    const ai = TestBed.inject(PortfolioAiService);
+    const {page, fixture} = placed(it => it.stocks = new Map([['AMD', makeStock({symbol: 'AMD'})], ['AMZN', makeStock({symbol: 'AMZN'})]]));
+    expect(ai.canAsk('p2')).withContext('not unless it is told to').toBeFalse();
+    page.asksAi = true;
+    page.plan = [
+      {kind: 'review', verb: 'YOUR CALL', text: 'Keep or sell: your call.', why: 'Why.', items: [{symbol: 'AMD'}]},
+      {kind: 'hold', verb: 'KEEP', text: 'Keep it.', why: 'Why.', items: [{symbol: 'AMZN'}]},
+    ];
+    fixture.detectChanges();
+    expect(ai.canAsk('p2')).toBeTrue();
+    ai.askAbout('p2').subscribe();
+    const http = TestBed.inject(HttpTestingController);
+    http.match(req => !req.url.endsWith('/stands')).forEach(req => req.flush({}));
+    const sent = http.expectOne('/claude/portfolio/stands');
+    expect(sent.request.body.portfolio).toBe('p2');
+    expect((sent.request.body.holdings as { symbol: string, plan?: string }[]).map(h => [h.symbol, h.plan])).toEqual([['AMD', 'YOUR CALL'], ['AMZN', 'KEEP']]);
+    expect(JSON.stringify(sent.request.body)).withContext('never the portfolio\'s name').not.toContain('Retirement');
+    sent.flush({store: 'watchlist', state: 'asking'}, {status: 202, statusText: 'Accepted'});
+    fixture.destroy();
+    expect(ai.canAsk('p2')).withContext('withdrawn with the bar').toBeFalse();
+  });
+
+  it('the bar has "Export" and "Import" among its links, and says where the portfolios are kept only when that is not the database', () => {
+    const {el, page, fixture} = placed();
+    const links = Array.from(el.querySelectorAll('.manage .link-button')).map(it => it.textContent?.trim());
+    expect(links).toEqual(['New portfolio', 'Rename', 'Delete', 'Export', 'Import']);
+    expect(el.querySelector('.bar-saved')).withContext('saved in the database: nothing to warn of').toBeNull();
+    page.savedIn = 'browser';
+    fixture.detectChanges();
+    expect(el.querySelector('.bar-saved')?.textContent).toContain('Saved in this browser only');
+  });
+
+  it('the bar hands on the loss budget for this purchase, and keeps what was there when it is not above 0', () => {
+    const {el, page, fixture} = placed();
+    const field = el.querySelector('input[name="move-budget"]') as HTMLInputElement;
+    expect(field.value).toBe('5');
+    field.value = '8';
+    field.dispatchEvent(new Event('change'));
+    expect(page.budgets).toEqual([8]);
+    field.value = '0';
+    field.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    expect(page.budgets).toEqual([8]);
+    expect(field.value).toBe('5');
+    expect(el.querySelector('#settings-problem')?.textContent).toContain('A loss budget is a share above 0%');
+    field.value = '80';
+    field.dispatchEvent(new Event('change'));
+    expect(page.budgets).toEqual([8, 50]);
+  });
+
+  it('the bar has no loss budget field while the portfolio is worth nothing, and no "Also count" without another portfolio', () => {
+    const {el} = placed(page => {
+      page.budget = undefined;
+      page.others = [];
+    });
+    expect(labels(el)).toEqual(['Cash', 'Most I can lose on one stock', 'Keep outside stocks', 'Take a profit at']);
+  });
+
+  it('the bar ticks a portfolio to count, and unticks it', () => {
+    const {el, page, fixture} = placed();
+    const tick = () => el.querySelector('.count-with input') as HTMLInputElement;
+    tick().click();
+    expect(page.counted).toEqual([['p1']]);
+    page.countWith = ['p1'];
+    fixture.detectChanges();
+    expect(tick().checked).toBeTrue();
+    tick().click();
+    expect(page.counted).toEqual([['p1'], []]);
+  });
+
+  it('the bar has the one "Ask the AI": it asks, says so while the AI answers, and is grey when nothing can be asked', () => {
+    const {el, page, fixture} = placed();
+    const button = () => el.querySelector('button.ask-ai') as HTMLButtonElement;
+    expect(button().textContent?.trim()).toBe('Ask the AI');
+    button().click();
+    expect(page.asks).toBe(1);
+    page.ask = {...page.ask!, busy: true};
+    fixture.detectChanges();
+    expect(button().disabled).toBeTrue();
+    expect(button().textContent?.trim()).toBe('The AI is answering');
+    expect(button().querySelector('.ai-dots')).withContext('three dots while it answers').not.toBeNull();
+    page.ask = {...page.ask!, busy: false, can: false};
+    fixture.detectChanges();
+    expect(button().disabled).toBeTrue();
+    page.ask = undefined;
+    fixture.detectChanges();
+    expect(button()).toBeNull();
+  });
+
+  // The owner, 2026-11-30: "the portfolios would be nice to be represented as tabs with green/red/neutral dot to
+  // signify action"; asked which dot a decision gets: amber.
+  const dotsOn = (el: HTMLElement) => Array.from(el.querySelectorAll('.tabrow .name'))
+    .map(tab => Array.from(tab.querySelectorAll('.dot')).map(dot => ['sell', 'decide', 'buy', 'none'].find(kind => dot.classList.contains(kind))));
+
+  it('the bar: the portfolios are tabs, a dot on each for what its plan asks, the words for the pointer and a screen reader', () => {
+    const {el} = placed(page => page.todoOf = {
+      p1: {kinds: ['setup', 'trim', 'buy'], says: 'to do: YOUR LIMIT, SELL SOME, BUY'}, p2: {kinds: [], says: 'nothing to do today'},
+    });
+    expect(dotsOn(el)).toEqual([['sell', 'decide', 'buy'], ['none']]);
+    const tabs = Array.from(el.querySelectorAll('.tabrow .name'));
+    expect(tabs.map(tab => tab.textContent?.replace(/\s+/g, ' ').trim())).toEqual(['Brokerage (to do: YOUR LIMIT, SELL SOME, BUY)', 'Retirement (nothing to do today)']);
+    expect(tabs.map(tab => tab.getAttribute('aria-pressed'))).toEqual(['false', 'true']);
+    expect(tabs[1].classList).toContain('shown');
+    expect(el.querySelector('.tabrow .todo')).withContext('the words no longer stand after the name').toBeNull();
+    expect(el.querySelector('.tabrow')!.nextElementSibling!.tagName.toLowerCase()).withContext('the strip is joined to the tabs').toBe('mat-card');
+  });
+
+  it('the bar: a decision alone is an amber dot, and a plan not worked out yet has none', () => {
+    expect(dotsOn(placed(page => page.todoOf = {p2: {kinds: ['review'], says: 'to do: YOUR CALL'}}).el)).toEqual([[], ['decide']]);
+    expect(dotsOn(placed(page => page.todoOf = {p1: {kinds: ['buy'], says: 'to do: BUY'}, p2: {kinds: ['trim'], says: 'to do: SELL SOME'}}).el)).toEqual([['buy'], ['sell']]);
+  });
+
+  it('the bar: "Settings" says what is set and opens the fields; Escape and a click elsewhere close them', () => {
+    const {el, fixture} = placed();
+    const button = el.querySelector('.settings-button') as HTMLButtonElement, panel = el.querySelector('.settings-panel') as HTMLElement;
+    expect(button.querySelector('.settings-word')!.textContent).toBe('Settings');
+    expect(button.querySelector('.settings-said')!.textContent).toContain("5% this week's buy");
+    expect(panel.hidden).withContext('closed until asked for').toBeTrue();
+    expect(panel.querySelectorAll('.settings input[name]').length).withContext('every field is in the panel').toBeGreaterThanOrEqual(4);
+    button.click();
+    fixture.detectChanges();
+    expect(panel.hidden).toBeFalse();
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    panel.querySelector('input')!.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    fixture.detectChanges();
+    expect(panel.hidden).withContext('Escape').toBeTrue();
+    expect(document.activeElement).withContext('the keyboard is back on the button').toBe(button);
+    button.click();
+    fixture.detectChanges();
+    panel.querySelector('input')!.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    fixture.detectChanges();
+    expect(panel.hidden).withContext('a click inside keeps them open').toBeFalse();
+    document.body.click();
+    fixture.detectChanges();
+    expect(panel.hidden).withContext('a click elsewhere').toBeTrue();
+  });
+
+  it('the bar: "Settings" names the limit as not set until one is entered, and what is kept and the profit level once they are', () => {
+    const {fixture} = placed();
+    const card = fixture.debugElement.query(it => it.componentInstance instanceof PositionsCardComponent).componentInstance as PositionsCardComponent;
+    card.portfolio = {...card.portfolio, lossBudgetPercent: undefined, reservePercent: undefined};
+    expect(card.settingsSaid).toBe("limit not set · 5% this week's buy");
+    card.portfolio = {...card.portfolio, lossBudgetPercent: 7.5, reservePercent: 10};
+    expect(card.settingsSaid).toBe("7.5% a stock · 5% this week's buy · keep 10%");
+  });
+
+  it('the bar: what the page hands in stands in the strip: what to do first, the plan\'s lines, then the head', () => {
+    const {el} = placed();
+    const strip = el.querySelector('mat-card.part-bar mat-card-content') as HTMLElement;
+    expect(el.querySelector('.strip-top')!.firstElementChild!.textContent).toBe('To do');
+    expect(el.querySelector('.strip-top .tools .ask-ai')).withContext('"Ask the AI" beside "Settings"').not.toBeNull();
+    expect(strip.querySelector('.plan-lines .line')!.textContent).toBe('A line of the plan.');
+    const order = Array.from(strip.children).map(it => it.className.split(' ')[0]);
+    expect(order.indexOf('plan-lines')).toBeLessThan(order.indexOf('body'));
+    expect(order.indexOf('strip-top')).toBe(0);
+  });
+
+  // The owner's practice account at Alpaca as a portfolio (2026-11-30): Alpaca keeps its record, so the page does not
+  // offer to change it, and it is kept apart from the owner's real accounts.
+  const alpaca = (page: PageWithAPart) => {
+    page.book = {...page.book, active: 'alpaca-paper', portfolios: [...page.book.portfolios, {v: 1, id: 'alpaca-paper', name: 'Alpaca (practice)', positions: {}}]};
+    page.card.portfolio = {...page.card.portfolio, broker: {name: 'alpaca-paper', syncedAt: new Date().toISOString()}};
+    page.brokerSettings = {enabled: false, mode: 'sim', maxOrderDollars: 1000, maxDayDollars: 2000, allowedSymbols: []};
+  };
+
+  it('the Alpaca portfolio has no Rename, Delete or Also count, and its cash cannot be typed', () => {
+    const {el} = placed(alpaca);
+    expect(Array.from(el.querySelectorAll('.manage .link-button')).map(it => it.textContent?.trim())).toEqual(['New portfolio', 'Export', 'Import']);
+    expect(el.querySelector('.count-with')).toBeNull();
+    expect((el.querySelector('input[name="cash"]') as HTMLInputElement).disabled).toBeTrue();
+    expect((el.querySelector('input[name="limit"]') as HTMLInputElement).disabled).withContext('its own limit stays the owner\'s').toBeFalse();
+    expect(el.querySelector('.kept-note')!.textContent!.trim()).toBe('Alpaca keeps this account\'s record. Place orders with "Order…" in the table.');
+  });
+
+  it('without Alpaca\'s keys the Alpaca portfolio can be deleted, still not renamed', () => {
+    const {el} = placed(page => {
+      alpaca(page);
+      page.brokerOff = true;
+    });
+    expect(Array.from(el.querySelectorAll('.manage .link-button')).map(it => it.textContent?.trim())).toEqual(['New portfolio', 'Delete', 'Export', 'Import']);
+  });
+
+  it('another portfolio\'s Also count does not list the Alpaca portfolio', () => {
+    const {el} = placed(page => page.others = [{id: 'p1', name: 'Brokerage'}, {id: 'alpaca-paper', name: 'Alpaca (practice)'}]);
+    expect(Array.from(el.querySelectorAll('.count-with label')).map(it => it.textContent?.trim())).toEqual(['Brokerage']);
+    expect(el.querySelector('.kept-note')).withContext('a portfolio recorded by hand says nothing of Alpaca').toBeNull();
+    expect(placed(page => page.others = [{id: 'alpaca-paper', name: 'Alpaca (practice)'}]).el.querySelector('.count-with')).toBeNull();
+  });
+
+  it('the as-of line shows the copy\'s time, and says Alpaca is not answering when stale', () => {
+    const {el, page, fixture} = placed(alpaca);
+    expect(el.querySelector('.as-of')!.textContent!.trim()).toMatch(/^· as of \d\d:\d\d$/);
+    page.brokerStale = true;
+    fixture.detectChanges();
+    expect(el.querySelector('.as-of')!.textContent!.trim()).toMatch(/^· as of \d\d:\d\d · Alpaca is not answering$/);
+    // In sight too, over the figures: "as of" stands inside "Settings", which is closed.
+    expect(el.querySelector('.kept-stale')!.textContent!.trim()).toMatch(/^Alpaca is not answering: what is shown is its copy as of \d\d:\d\d\. Orders that wait there may be missing from the table until it answers\.$/);
+    page.brokerStale = false;
+    fixture.detectChanges();
+    expect(el.querySelector('.kept-stale')).toBeNull();
+    expect(placed().el.querySelector('.as-of')).toBeNull();
+  });
+
+  it('the Alpaca portfolio\'s settings hold the trading switch and its limits, and "Settings" says whether trading is on', () => {
+    const {el, page, fixture} = placed(alpaca);
+    expect(el.querySelector('.settings-said')!.textContent).toContain('trading off');
+    const trading = el.querySelector('.settings-panel app-broker-settings input[name="trading"]') as HTMLInputElement;
+    trading.click();
+    expect(page.brokerChanges).toEqual([{enabled: true, mode: 'alpaca-paper'}]);
+    page.brokerSettings = {...page.brokerSettings!, enabled: true};
+    fixture.detectChanges();
+    expect(el.querySelector('.settings-said')!.textContent).toContain('trading on');
+    expect(placed().el.querySelector('app-broker-settings')).withContext('no switch on a portfolio recorded by hand').toBeNull();
+  });
+
+  it('the bar says a notice with its Undo; "What you own" does not repeat it', () => {
+    const notice = {text: 'Added a purchase.', undo: undefined};
+    expect(placed(page => page.notice = notice).el.querySelector('.notice')?.textContent).toContain('Added a purchase.');
+    expect(placed(page => {
+      page.part = 'own';
+      page.notice = notice;
+    }).el.querySelector('.notice')).toBeNull();
   });
 });

@@ -20,6 +20,10 @@ python backtest_validation6.py # pre-registered #9: does taking a profit make a 
 python backtest_validation6.py --as-run # the same on the bars as downloaded: prints the first run (2026-11-25) again, records nothing
 python backtest_summary.py     # pooled out-of-sample numbers quoted in the app
 python backtest_plan.py        # the plan as a whole, replayed step by step in monthly batches (descriptive)
+node backtest_investors.mjs     # pre-registered #10: do the investor checklists (page /investors) pay when 4 or 5 agree?
+node backtest_investors_fresh.mjs # pre-registered #11 and #12: quality inside dips, Lynch's "avoid", on a ninth, fresh list
+node backtest_clone13f.mjs      # pre-registered #13: copying Berkshire's and Pershing Square's new buys (SEC 13F)
+node investors_evidence.mjs     # writes the figures of #10-#13 into src/app/investors/investor-evidence.generated.ts
 python backtest_several.py     # pre-registered #8: how many to hold, on 30 years of monthly prices of three lists
 python explore_least_tied.py   # the free look behind #8: "the one least tied to what you own" (needs numpy and pandas; not shipped)
 python explore_gain_loss.py    # a free look: which ten of the marked stocks to keep, by potential gain or loss (needs numpy; not shipped)
@@ -70,7 +74,7 @@ On Windows, set `PYTHONIOENCODING=utf-8` when piping the output to a file or ano
 
 ## The plan the app shows, and how it did when replayed (`backtest_plan.py`, 2026-11-22)
 
-The app's first card, "Your plan today", turns the tested pieces into steps for the portfolio being shown, worded
+The app's plan (until 2026-11-29 a card named "Your plan today"; now lines of the Portfolio view) turns the tested pieces into steps for the portfolio being shown, worded
 for someone new to investing. It adds no rule of its own:
 
 | Step in the card | Where it comes from |
@@ -715,7 +719,7 @@ reach further than a quoted number:
   3 of the 1,604 positions of the fresh list were a dip only because of that bar, two of them calm ones. Without
   them the calm group's bad case is 23.2% where it was 23.5%, and the page rounds that to 23% where it showed
   24%. So the amount of a calm stock that fits a limit comes out about 4% larger, and a calm holding's bad case
-  in dollars about 4% smaller. The volatile group and the one in between keep 41% and 31%. A size in "Could add"
+  in dollars about 4% smaller. The volatile group and the one in between keep 41% and 31%. A size of the plan (shown in "Could add" until 2026-11-29)
   is also each stock's share of the risk among the stocks of a portfolio, so beside a calm holding the sizes of
   the others come out a little smaller (about 1% in a portfolio of five), and what could be added to a holding
   moves by a few percent with them.
@@ -818,6 +822,10 @@ update whose verdict differs from this first run's or whose ratio leaves 1 to 1.
 
 ## Pre-registered #11 and #12: share splits in the prices (`backtest_splits.py`, 2026-11-28)
 
+> Two sets of tests share the numbers #10 to #12: this one (and #10, losing money, above) and the investor
+> checklists further down (#10 to #13, 2026-11-29). Name them with their subject ("#11, splits"; "#11, investor
+> checks") when quoting them; the page names the tests it shows by what they checked, not by number.
+
 Written and committed (6b284e8) before the script existed. On the development page one stock's year of daily prices
 jumps x8.9 in a day, so its "Swings" read 637%; a split that the prices or the quote's 52-week high do not adjust
 for would make a false drop from the high, and a growing company would be marked DIP BUY for nothing. Neither
@@ -840,12 +848,31 @@ F1, written the same day, is a forward test of the mark through the daily log, t
 have had 26 weeks (not before 2027-05-27): CONTRADICTED if 30% or more of them lost 31% or more (the strip says 1 in
 10). The reader's own lists are a chosen few, so a pass there proves nothing; only a contradiction changes the page.
 
+## The broad record (`tools/recorder/broad.js`, from 2026-11-29)
+
+The daily log follows the reader's own lists and holdings: a few dozen chosen stocks that move together, so a
+forward test there can only contradict (F1). Since 2026-11-29 the app's daily recording also reads, once a week
+(the first recorded day of each Monday-to-Sunday week), a fixed list the same way it reads the log: the 202 stocks
+of pre-registered #7's seventh list, written down once in `tools/recorder/broad-list.js`, never to be changed.
+Nobody picked them for how they went, and a company that fails stays on the list, so the record carries no
+survivor bias from the day it starts: a stock that stops being quoted shows in the status as missing, which a test
+must count, not drop. Each reading holds what a day of the log holds (price, mark, analyst target and rating, the
+rest of `Snap`), with the S&P 500 and the VIX, under the store keys `broad-log-YYYY` (one a year, about 1 MB) and
+`broad-status`. A reading that fails never fails the day; the next day's run tries again. It shows nothing on the
+page.
+
+It is for the questions past prices cannot answer, because the sources keep no history: analysts' targets and
+ratings, an order among DIP BUYs, how the mark does on companies that later fail. Any test on it is written down in
+`quality_rules.py`, with its measure and its mark, before the readings it would use exist. A symbol is looked up as
+the page looks it up, so one may resolve to another listing than the test's saved id.
+
 ## Known limits of these tools
 
 - Every list is of companies that exist today (survivorship bias), and all weekly tests cover one market period.
+  The page's strip says so ("and leave out companies that failed"); the broad record above is free of it from 2026-11-29 on.
 - Analyst targets and ratings have no history in these sources. The app keeps a daily log so they can be tested
   later (in its database, under the store's key `log`; the app records it itself on weekdays, and "Export log"
-  in the Dip candidates card gives a copy).
+  in the Dip candidates card gives a copy), and a weekly broad record of 202 fixed stocks (above).
 - A refresh keeps the same lists of symbols, so companies that are taken over or delisted later drop out of them:
   survivorship grows slowly with every refresh. The update stops if more than a tenth of the stocks go missing.
 - `fundamentals()` dates annual statements by `reportDate`, which is the fiscal year end, not the filing date
@@ -875,3 +902,54 @@ have had 26 weeks (not before 2027-05-27): CONTRADICTED if 30% or more of them l
   were kept back: **no unused stocks are left**. A new question about weekly prices has only the future to be
   tested on (the daily log). Long-history (monthly, 1994+) questions have been looked at on seven lists (#8 used
   the fresh, sixth and seventh); the eighth has no monthly history downloaded.
+
+## Pre-registered #10: the investor checklists (`backtest_investors.mjs`, run 2026-11-29)
+
+The page /investors runs five checklists in the style of Graham, Buffett, Munger, Lynch and Ackman and says
+"They agree" when 4 or 5 are on one side. The test and its pass marks were written into the script before any
+history was downloaded, and the script refuses to run if `src/app/investors/evaluators.ts` is not the file it was
+registered with (SHA-256 in the script). It imports that file itself, so the rules tested are the page's rules.
+Each month, each stock is rebuilt from the yearly statements filed by then (`sourceDate`) and that month's price.
+Not rebuilt: current ratio, gross margin, dividends, ownership, inventory (those checks say "can't check").
+
+| 493 stocks (tuning, holdout, validation, mid caps), 140,764 stock-months, 1995–2025, 12-month price return | Gap vs all stocks that month | P(wrong side) | 1995–2009 | 2010–2025 | Result |
+|---|---|---|---|---|---|
+| H1: 4–5 agree to buy (4,138 stock-months) | −2.6 pts | 88% | −2.3 | −2.9 | **FAIL** |
+| H2: 4–5 agree to stay away (20,977 stock-months) | +10.0 pts | 100% | +5.6 | +14.2 | **FAIL** |
+
+Consequence, as fixed in advance: the page says that it was tested and that agreement did not beat the other
+stocks, either way. Nothing else changes.
+
+For context only: each checklist alone, its "likes" trailed the other stocks (Graham −3.1, Buffett −3.5, Munger
+−2.5, Ackman −4.0) and only Lynch's did not (+0.1); Lynch is also the only one whose "avoids" did worse (−5.1).
+"Stay away" doing so much better is at least partly the survivors in today's lists: a small, indebted,
+loss-making company of 1998 is on these lists only because it later did very well. That bias works against
+every "quality" checklist here, so the test cannot say they are useless on all stocks; it does say that, on the
+stocks this app looks at, agreement among them picked nothing better. A changed checklist needs a new
+pre-registered test on other data.
+
+## Pre-registered #11, #12, #13: what the investors' ideas might still do (run 2026-11-29)
+
+After #10 a free look (`explore_investors.py`, same stocks, cannot ship) suggested two things, and the research
+(`docs/investor-research.md`) a third. Each was written into its script before its data was downloaded.
+
+**#11 and #12 ran on a ninth list never used before**: S&P 500, 400 and 600 members (Wikipedia, 2026-11-29) that
+are in none of the earlier lists, 495 symbols frozen in `backtest_investors_fresh.mjs`, mostly small companies.
+474 had a view; 105,508 stock-months, 1995–2025. Shared code: `investors_common.mjs` (its `--check` rebuilds #10's
+140,764 stock-months exactly).
+
+| Test | Result | Figures |
+|---|---|---|
+| #11: among dips (≥15% below the 12-month high), those Buffett's or Munger's checklist likes fall 30%+ less often within a year | **PASS** | 20.5% against 28.5%; monthly difference −7.5 pts, P < 0.1%; 1995–2009 −9.7, 2010–2025 −5.5; 1-in-10 year −31.9% against −39.8%. Context: they also earned less, 17.0% against 23.7% a year on average |
+| #12: stocks Lynch's checklist avoids trail the other stocks | **PASS** | −6.7 pts a year, P < 0.1%; −7.3 and −6.1 in the halves; median +5.4% against +8.4% |
+| #13: copying the new buys in Berkshire's and Pershing Square's 13F filings (2013–2025, bought at the filing month's end, kept 12 months) beats the market | **FAIL** | 80 priced buys: mean −3.5 pts against SPY (P(≤ 0) = 87%), median −6.8, 32 of 80 beat it; 2013–2019 +1.7, 2020–2025 −7.2. Context: Berkshire's 60 buys −6.6 mean, Pershing's 20 +5.6 |
+
+Consequences, as fixed in advance: the page /investors says all four results (sentences in
+`src/app/investors/investor-evidence.ts`, figures generated). Nothing changes DIP BUY, the plan or the checklists;
+whether the plan uses #11 (for example in sizes) is the owner's decision and a change of its own.
+
+Limits to keep in mind: #11 is about risk, and its cost in return is large on these survivors (failed small companies
+are missing, which flatters the risky dips most). #12's avoided stocks are also the calmer ones (fewer 30% falls),
+so part of their lower return is lower risk. #13 could not price 45 of its 125 buys: OpenFIGI gave no ticker for many
+CUSIPs (Exxon, Chubb, Aon, among others) and the name check dropped a few spelled differently (DOMINOS / DOMINO'S).
+That is a flaw of the method as registered; fixing it on the same buys would not be a new test.

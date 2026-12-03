@@ -3,10 +3,18 @@ import {HttpClientTestingModule, HttpTestingController, TestRequest} from "@angu
 import {By} from "@angular/platform-browser";
 import {NoopAnimationsModule} from "@angular/platform-browser/animations";
 import {MatSnackBar} from "@angular/material/snack-bar";
-import {of, Subject} from "rxjs";
+import {of, Subject, throwError} from "rxjs";
 import {startsFolded, WatchlistTableComponent} from "./watchlist-table.component";
+import {SymbolSuggestComponent} from "../shared/symbol-suggest/symbol-suggest.component";
 import {PageView} from "./page-view";
-import {CouldAddComponent} from "./could-add/could-add.component";
+import {PortfolioTableComponent} from "./portfolio-table/portfolio-table.component";
+import {PortfolioAiService} from "./portfolio-ai.service";
+import {PortfolioStoreService} from "./portfolio-store.service";
+import {NamedPortfolio, parseBook} from "./portfolio-book";
+import {BrokerService} from "./broker/broker.service";
+import {AUTO_ASK, AUTO_COUNTS_KEY, BUSY_RETRY_MS, SETTLE_MS} from "./auto-ask";
+import {AiStep} from "./buy-move/move-ai";
+import {oneAsk} from "./one-ask";
 import {makeStock} from "./testing/fixtures";
 
 describe('WatchlistTableComponent: the two views of the one page', () => {
@@ -34,11 +42,84 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
   const tags = (el: HTMLElement) => Array.from(el.children).map(it => it.tagName.toLowerCase());
   const say = (el: Element | null) => (el?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-  it('opens on the portfolio\'s view: the plan box, "Could add", then how the plan was tested', () => {
+  // The owner, 2026-11-29: "a clean view of the portfolio - no noise ... and a clean what to buy". The bar (which
+  // portfolio, every setting once), the head (the AI's conclusion, the risks, now and after), one box for what there
+  // is to do ("What you own" and "This week's buy", with "Could add" folded into the buy), then how the plan was tested.
+  // Since 2026-11-30 the head stands in the bar's own strip (the owner, of the header prototype's layout 1: "I like
+  // this one"): the portfolios as tabs, then one strip with what to do, the settings, the AI and the head.
+  it('opens on the portfolio\'s view: the bar with the head in its strip, one box for what to do, and how the plan was tested', () => {
     const fixture = create();
     expect(part(fixture, '.view-portfolio').hidden).toBeFalse();
     expect(part(fixture, '.view-watchlist').hidden).toBeTrue();
-    expect(tags(part(fixture, '.view-portfolio'))).toEqual(['app-positions-card', 'app-could-add', 'app-plan-evidence']);
+    expect(tags(part(fixture, '.view-portfolio'))).toEqual(['app-positions-card', 'section', 'app-plan-evidence']);
+    expect(part(fixture, '.view-portfolio app-positions-card mat-card app-portfolio-head')).withContext('the head, in the strip').not.toBeNull();
+    expect(part(fixture, '.view-portfolio app-positions-card .strip-top .todo-lead')).withContext('what to do, first in the strip').not.toBeNull();
+  });
+
+  // The owner's practice account at Alpaca (2026-11-30). The server copies it into the saved portfolios and answers
+  // with the copy; the page puts it into its own book and does not save the book back: the server already holds it.
+  it('a sync answer puts the copy in the book without saving the book to the store', () => {
+    const fixture = create();
+    const view = fixture.componentInstance;
+    const copy: NamedPortfolio = {
+      v: 1, id: 'alpaca-paper', name: 'Alpaca (practice)', broker: {name: 'alpaca-paper', syncedAt: '2026-11-20T20:05:00.000Z'},
+      cash: 4400, positions: {AAA: {symbol: 'AAA', shares: 4, price: 100}},
+    };
+    const waiting = [{id: 'o1', symbol: 'BBB', side: 'buy' as const, qty: 2, limitPrice: 300, filledQty: 0}];
+    const settings = {enabled: true, mode: 'alpaca-paper', maxOrderDollars: 1000, maxDayDollars: 2000, allowedSymbols: []};
+    const sync = spyOn(TestBed.inject(BrokerService), 'sync').and.returnValue(of({synced: true, portfolio: copy, waiting, settings}));
+    const save = spyOn(TestBed.inject(PortfolioStoreService), 'save').and.callThrough();
+    const first = view.book.portfolios.map(it => it.id);
+    view.syncBroker();
+    fixture.detectChanges();
+    expect(view.book.portfolios.map(it => it.id)).toEqual([...first, 'alpaca-paper']);
+    expect(view.book.portfolios[view.book.portfolios.length - 1].cash).toBe(4400);
+    expect(save).not.toHaveBeenCalled();
+    expect(parseBook(localStorage.getItem('watchlist.portfolios.v2')!)!.portfolios.map(it => it.id)).withContext('kept in this browser').toContain('alpaca-paper');
+    expect([view.brokerWaiting, view.brokerSettings, view.brokerStale] as unknown[]).toEqual([waiting, settings, false]);
+    expect(Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.tabrow .name')).some(it => it.textContent!.trim().startsWith('Alpaca (practice)')))
+      .withContext('a tab like the others').toBeTrue();
+    // Alpaca not answering: the last copy stays, the page knows it is an older one, and what was waiting is still
+    // taken as waiting (the review of 2026-11-30: "none waiting" brought "Order…" back on a row with an order).
+    sync.and.returnValue(of({synced: false, reason: 'not-answering', portfolio: copy, waiting: [], settings}));
+    view.syncBroker();
+    expect([view.brokerStale, view.brokerWaiting] as unknown[]).toEqual([true, waiting]);
+    // A change of the trading settings that the app does not take: said, and the settings in force are shown again.
+    const change = spyOn(TestBed.inject(BrokerService), 'changeSettings').and.returnValue(of(undefined));
+    jasmine.clock().install();
+    view.changeBrokerSettings({maxOrderDollars: 5000});
+    expect(view.notice!.text).toBe('That change to "Orders at Alpaca" was not saved: the app did not take it. The settings are as they were.');
+    expect(view.brokerSettings).withContext('taken away, so that the fields are drawn again').toBeUndefined();
+    jasmine.clock().tick(1);
+    jasmine.clock().uninstall();
+    expect(view.brokerSettings as unknown).toEqual(settings);
+    change.and.returnValue(of({...settings, maxOrderDollars: 5000}));
+    view.changeBrokerSettings({maxOrderDollars: 5000});
+    expect(view.brokerSettings!.maxOrderDollars).toBe(5000);
+    view.brokerSettings = settings;
+    // The Alpaca portfolio shown: it cannot be renamed or removed from the page while Alpaca's keys are set.
+    view.selectPortfolio('alpaca-paper');
+    view.renamePortfolio('Mine');
+    view.removePortfolio();
+    expect(view.book.portfolios.map(it => it.name)).toContain('Alpaca (practice)');
+    // An import of a file from before the account was there, and an Undo: the copy is put back into the page's book.
+    view.selectPortfolio(first[0]);
+    view.importBook(JSON.stringify({v: 2, active: 'p1', portfolios: [{v: 1, id: 'p1', name: 'From a file', positions: {}}]}));
+    expect(view.book.portfolios.map(it => it.id)).toEqual(['p1', 'alpaca-paper']);
+    expect(view.book.portfolios[1].cash).toBe(4400);
+    view.undoChange();
+    expect(view.book.portfolios.map(it => it.id)).toContain('alpaca-paper');
+    // The keys are gone (the server says so): now the owner can let the portfolio go, and it stays gone.
+    sync.and.returnValue(of({synced: false, reason: 'not-configured', portfolio: copy, waiting: []}));
+    view.syncBroker();
+    view.selectPortfolio('alpaca-paper');
+    view.renamePortfolio('Mine');
+    expect(view.book.portfolios.map(it => it.name)).withContext('still not renamed').toContain('Alpaca (practice)');
+    view.removePortfolio();
+    expect(view.book.portfolios.map(it => it.id)).not.toContain('alpaca-paper');
+    view.addPortfolio('Another');
+    expect(view.book.portfolios.map(it => it.id)).withContext('a later change does not bring it back').not.toContain('alpaca-paper');
+    expect(sync).withContext('the page does not copy by itself in a test').toHaveBeenCalledTimes(3);
   });
 
   // Found by a review of the page: the box stood in the first screen while the prices loaded and then dropped by
@@ -224,16 +305,6 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
     expect(view.classList.contains('pane-folded')).withContext('the layout does not follow the box').toBeFalse();
   });
 
-  // The BUY line says: see "Could add". In a laptop window that box is two screens down.
-  it('brings the "Could add" box into view, and the keyboard to it, when the plan\'s line asks for it', () => {
-    const fixture = create();
-    const box = part(fixture, 'app-could-add');
-    const scrolled = spyOn(box, 'scrollIntoView');
-    fixture.componentInstance.showCouldAdd();
-    expect(scrolled).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(box);
-  });
-
   // What comes after "New list" is typing its name: the field is ready for it without a second click.
   it('puts the keyboard into the name field when "New list" opens its form', () => {
     const fixture = create();
@@ -396,7 +467,6 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
       fixture.detectChanges();
       expect(page.noPrices).toBeTrue();
       expect(say(part(fixture, 'app-plan-card .instead p'))).toBe('Today\'s prices could not be loaded: the data source did not answer. Without them there is no plan to show.');
-      expect(say(part(fixture, 'app-could-add .empty.instead'))).toBe('Today\'s prices could not be loaded: the data source did not answer.');
       expect(part(fixture, 'app-plan-card .waiting')).toBeNull();
       const loadAll = spyOn(page, 'loadAll');
       part(fixture, 'app-plan-card .instead button').click();
@@ -616,17 +686,24 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
   });
 
   describe('"Find a stock", at the top of the Watchlist', () => {
-    it('stands in the bar at the top, named for a screen reader, and offers the stocks of the lists while typing', () => {
+    it('stands in the bar at the top, named for a screen reader, and offers the stocks of the lists while typing', fakeAsync(() => {
       const fixture = create(), page = fixture.componentInstance;
-      page.findable = [{symbol: 'ACME', name: 'Acme Tools Inc'}, {symbol: 'ZED', name: 'Zed Energy Corp'}];
+      page.findable = [{symbol: 'ACME', name: 'Acme Tools Inc'}, {symbol: 'ZED', name: 'Zed Energy Corp'}, {symbol: 'ZAP', name: 'Acme Zap Co'}];
       fixture.detectChanges();
       const form = part(fixture, '.page-tools form.find')!;
       expect(form.getAttribute('role')).toBe('search');
       expect(say(form.querySelector('label'))).toBe('Find a stock in your lists, by its symbol or its company\'s name');
-      expect(form.querySelector('input')!.getAttribute('placeholder')).toContain('Find a stock');
-      expect(Array.from(form.querySelectorAll('datalist option')).map(option => [option.getAttribute('value'), say(option)]))
-        .toEqual([['ACME', 'Acme Tools Inc'], ['ZED', 'Zed Energy Corp']]);
-    });
+      const input = form.querySelector('input')!;
+      expect(input.getAttribute('placeholder')).toContain('Find a stock');
+      input.value = 'ac';
+      input.dispatchEvent(new Event('input'));
+      tick();
+      const suggest: SymbolSuggestComponent = fixture.debugElement.query(By.directive(SymbolSuggestComponent)).componentInstance;
+      expect(suggest.options.map(it => [it.symbol, it.name]))
+        .withContext('symbols that begin with it first, then names that begin with it')
+        .toEqual([['ACME', 'Acme Tools Inc'], ['ZAP', 'Acme Zap Co']]);
+      flush();
+    }));
 
     it('says so beside the field when nothing in the lists fits, keeps what was typed, and takes the sentence back once something fits', () => {
       const fixture = create(), page = fixture.componentInstance;
@@ -784,9 +861,9 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
     expect(page.portfolio.positions['ACME']).withContext('as it was before the correction').toEqual(jasmine.objectContaining({shares: 10, price: 100}));
   });
 
-  // A purchase entered in "Could add" is said where the reader is when the plan box, which holds the notice, is not
-  // on screen (in a window that shows the two boxes one under the other).
-  it('says a purchase entered in "Could add" in a message of its own when the plan box is out of sight', () => {
+  // A purchase entered in a row of "This week's buy" is said where the reader is when the bar, which holds the notice,
+  // is not on screen.
+  it('says a purchase entered away from the bar in a message of its own when the bar is out of sight', () => {
     const fixture = create(), page = fixture.componentInstance;
     const opened = spyOn(fixture.debugElement.injector.get(MatSnackBar), 'open').and.returnValue({onAction: () => new Subject<void>()} as any);
     const box = document.querySelector('app-positions-card') as HTMLElement;
@@ -835,45 +912,6 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
     expect(say(part(fixture, 'app-positions-card .notice'))).toContain('Removed ACME from what you own.');
   });
 
-  it('tells "Could add" which portfolio is shown, and that it is still working while prices arrive', () => {
-    const fixture = create();
-    expect(say(part(fixture, 'app-could-add h2'))).toBe('Could add');
-    expect(say(part(fixture, 'app-could-add p.empty'))).toBe('Working it out from today\'s prices.');
-    expect(fixture.componentInstance.shownName).toBe(fixture.componentInstance.book.portfolios[0].name);
-  });
-
-  // "Could add" splits the shown portfolio's cash between the stocks the user ticks. The page hands it that cash,
-  // what the sizes were worked out from, and the stocks that are owned and can be added to.
-  it('hands "Could add" what it splits the cash from', () => {
-    const fixture = create(), page = fixture.componentInstance;
-    const sizing = {portfolioValue: 10_000, limitPercent: 10, holdings: []};
-    const additions = [{symbol: 'ACME', sharePercent: 4, dollars: 400, loss: 124, gain: 224, capped: false}];
-    page.portfolio = {...page.portfolio, cash: 1000};
-    page.sizing = sizing;
-    page.additions = additions;
-    page.couldAddNames = {ACME: 'Acme Tools Inc'};
-    fixture.detectChanges();
-    const box = fixture.debugElement.query(By.directive(CouldAddComponent)).componentInstance as CouldAddComponent;
-    expect(box.cash).toBe(1000);
-    expect(box.sizing).toBe(sizing);
-    expect(box.additions).toBe(additions);
-    expect(box.names).withContext('the names of its companies, for the symbols').toEqual({ACME: 'Acme Tools Inc'});
-  });
-
-  // The owner asked for a stock's risk to stand in "Could add". The page hands the box the case against each of its
-  // stocks (case-against.ts), by symbol, as it hands it what it knows of each stock.
-  it('hands "Could add" the case against each of its stocks', () => {
-    const fixture = create(), page = fixture.componentInstance;
-    const found = {
-      swings: '85%', beyondTests: false, swingsTip: 'Volatile.', volatility: 85, against: [], againstTip: '', facts: {},
-    };
-    page.couldAddCases = {ACME: found};
-    fixture.detectChanges();
-    const box = fixture.debugElement.query(By.directive(CouldAddComponent)).componentInstance as CouldAddComponent;
-    expect(box.cases).toEqual({ACME: found});
-    expect(Object.keys(create().componentInstance.couldAddCases)).withContext('none before the stocks are known').toEqual([]);
-  });
-
   // How far the stocks of the shown portfolio are one bet: said from what each is worth today and from the year of
   // prices the page has loaded, in place of the sentence that quoted a figure for the last month.
   it('works out for "What you own" how far the stocks of the shown portfolio are one bet', () => {
@@ -887,9 +925,9 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
     ['ACME', 'ZED'].forEach(symbol => loaded.set(symbol, makeStock({symbol, price: 100, closes})));
     page.savePosition({symbol: 'ACME', shares: 10, price: 100});
     page.savePosition({symbol: 'ZED', shares: 10, price: 100});
-    expect(page.positionsTogether).toBe('Both of your stocks are in Technology. Over the past year your stocks moved like one bet.');
+    expect(page.positionsTogether).toBe('Both of your stocks are in Technology. Over the past year your stocks moved like one stock.');
     // The same as figures, for the place beside the headline of "What you own".
-    expect(page.positionsBet.map(it => [it.label, it.value])).toEqual([['Most money in', 'Technology, both stocks'], ['Moved like', 'one bet']]);
+    expect(page.positionsBet.map(it => [it.label, it.value])).toEqual([['Biggest sector', 'Technology, both stocks'], ['Moved like', 'one stock, not 2']]);
 
     // A third holding whose quote did not load: the sentence would be about two stocks under a headline of three.
     // NO PRICE says what to do; until then the sentence is not shown.
@@ -906,14 +944,78 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
     expect(page.portfolio.takeProfitPercent).toBeUndefined();
   });
 
-  // The box splits only the cash above what the portfolio keeps outside stocks: the page hands it that amount.
-  it('hands "Could add" the dollars the shown portfolio keeps outside stocks', () => {
+  // The owner weighs what all their accounts hold when buying for one: "This week's buy" is handed the other
+  // portfolios, spends from the ones ticked, and keeps each portfolio's own settings with that portfolio.
+  it('hands this week\'s buy the portfolios it counts, each with its own settings, and keeps them with each portfolio', () => {
     const fixture = create(), page = fixture.componentInstance;
-    const box = () => fixture.debugElement.query(By.directive(CouldAddComponent)).componentInstance as CouldAddComponent;
-    expect(box().keep ?? undefined).withContext('no share set').toBeUndefined();
-    page.positions = {...page.positions, reserve: {percent: 20, dollars: 2000, cash: 1000, short: 1000, cashPercent: 10, atLeast: false}};
+    const box = () => fixture.debugElement.query(By.directive(PortfolioTableComponent)).componentInstance as PortfolioTableComponent;
+    page.saveSettings({cash: 5000});
+    const first = page.book.active, firstName = page.book.portfolios[0].name;
+    page.addPortfolio('Savings');
+    page.saveSettings({cash: 700});
     fixture.detectChanges();
-    expect(box().keep).toBe(2000);
+    const second = page.book.active;
+    expect(second).not.toBe(first);
+    expect(page.moveOthers).toEqual([{id: first, name: firstName}]);
+    expect(box().portfolios.map(p => p.id)).withContext('the shown one alone until another is ticked').toEqual([second]);
+    page.saveCountWith([first]);
+    fixture.detectChanges();
+    expect(page.portfolio.countWith).toEqual([first]);
+    expect(box().portfolios.map(p => [p.id, p.cash])).withContext('the shown one first').toEqual([[second, 700], [first, 5000]]);
+    // A setting of the other portfolio is kept with that one, not with the one shown.
+    page.saveMoveSettings({id: first, planBudgetPercent: 4});
+    fixture.detectChanges();
+    const other = page.book.portfolios.find(p => p.id === first)!;
+    expect(other.planBudgetPercent).toBe(4);
+    expect(page.portfolio.planBudgetPercent).toBeUndefined();
+    expect(box().portfolios[1]).toEqual(jasmine.objectContaining({budgetPercent: 4}));
+    expect(Object.keys(box().portfolios[1])).not.toContain('wholeShares');
+    // A change of the plan box's own settings keeps the move's.
+    page.saveSettings({cash: 800});
+    expect(page.portfolio.countWith).toEqual([first]);
+    page.saveCountWith([]);
+    expect(page.portfolio.countWith).toBeUndefined();
+  });
+
+  // A purchase recorded from one portfolio's part of the move is saved in that portfolio, whichever is shown.
+  it('records the purchases from this week\'s buy in the portfolio they were bought in', () => {
+    const fixture = create(), page = fixture.componentInstance;
+    page.saveSettings({cash: 5000});
+    const first = page.book.active;
+    page.addPortfolio('Savings');
+    page.saveSettings({cash: 700});
+    page.recordMoveTrades({id: first, trades: [
+      {symbol: 'ACME', holding: {symbol: 'ACME', shares: 10, price: 50}, cashChange: -500, text: 'Added 10 shares of ACME at 50.00.'},
+      {symbol: 'BOLT', holding: {symbol: 'BOLT', shares: 4, price: 25}, cashChange: -100, text: 'Added 4 shares of BOLT at 25.00.'},
+    ]});
+    const other = page.book.portfolios.find(p => p.id === first)!;
+    expect(Object.keys(other.positions).sort()).toEqual(['ACME', 'BOLT']);
+    expect(other.cash).toBe(4400);
+    expect(Object.keys(page.portfolio.positions)).toEqual([]);
+    expect(page.portfolio.cash).toBe(700);
+    // Kept with that portfolio as this week's buys (a review, 2026-11-29: the box proposed the same buy again), and
+    // handed back to the box; one Undo takes both back.
+    expect(other.weekBuys).toEqual([{symbol: 'ACME', dollars: 500, day: page.today}, {symbol: 'BOLT', dollars: 100, day: page.today}]);
+    page.saveCountWith([first]);
+    fixture.detectChanges();
+    const box = fixture.debugElement.query(By.directive(PortfolioTableComponent)).componentInstance as PortfolioTableComponent;
+    expect(box.portfolios.find(p => p.id === first)!.boughtThisWeek).toEqual([{symbol: 'ACME', dollars: 500}, {symbol: 'BOLT', dollars: 100}]);
+    expect(box.portfolios.find(p => p.id !== first)!.boughtThisWeek).toBeUndefined();
+  });
+
+  // Added to a stock already held: what this week's buy spent is the cost added, not the whole holding.
+  it('keeps as this week\'s buy only the cost added to a holding, and only buys of the past 7 days', () => {
+    const fixture = create(), page = fixture.componentInstance;
+    page.saveSettings({cash: 5000});
+    const id = page.book.active;
+    page.savePosition({symbol: 'ACME', shares: 10, price: 40, day: '2026-01-05'});
+    page['updateBook']({...page.book, portfolios: page.book.portfolios.map(p => ({...p, weekBuys: [{symbol: 'OLD', dollars: 300, day: '2020-01-01'}]}))});
+    page.recordMoveTrades({id, trades: [
+      {symbol: 'ACME', holding: {symbol: 'ACME', shares: 15, price: 43.333333}, cashChange: -250, text: 'Bought 5 more shares of ACME.'},
+    ]});
+    expect(page.portfolio.weekBuys).withContext('the one of 2020 is gone').toEqual([{symbol: 'ACME', dollars: 250, day: page.today}]);
+    page.undoChange();
+    expect(page.portfolio.weekBuys).toEqual([{symbol: 'OLD', dollars: 300, day: '2020-01-01'}]);
   });
 
   // The third setting of a portfolio, beside its cash and its limit: the share to keep outside stocks.
@@ -927,21 +1029,333 @@ describe('WatchlistTableComponent: the two views of the one page', () => {
     expect(page.portfolio.reservePercent).withContext('the field was emptied').toBeUndefined();
   });
 
-  // The ticks in the box belong to a portfolio, whatever its name: the box is told which one it is. And a holding
-  // whose price did not load is held all the same: the box counts it when it says how many stocks would be held.
-  it('tells "Could add" which portfolio it is, and how many of its holdings have no price today', () => {
-    const fixture = create(), page = fixture.componentInstance;
-    const box = () => fixture.debugElement.query(By.directive(CouldAddComponent)).componentInstance as CouldAddComponent;
-    expect(box().portfolioId).toBe(page.book.portfolios[0].id);
-    expect(box().unpriced).toBe(0);
-    page.savePosition({symbol: 'ACME', shares: 10, price: 100});   // no price arrives for it in this test
-    fixture.detectChanges();
-    expect(box().unpriced).toBe(1);
-    // Another portfolio is shown: the box is told its id, and that it holds nothing without a price.
-    page.addPortfolio('Savings');
-    fixture.detectChanges();
-    expect(page.book.portfolios.length).toBe(2);
-    expect(box().portfolioId).withContext('the one being shown now').toBe(page.book.portfolios[1].id);
-    expect(box().unpriced).toBe(0);
+});
+
+// The view has two AIs and one button (the owner, 2026-11-29: "AI native, AI driven"). The reader on this computer
+// answers one question at a time, so the holdings are asked first and the buy once that is answered.
+describe('WatchlistTableComponent: the one "Ask the AI" of the Portfolio view', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    TestBed.configureTestingModule({imports: [WatchlistTableComponent, HttpClientTestingModule, NoopAnimationsModule]});
   });
+  const yes = {can: true, busy: false, why: ''};
+  const no = {can: false, busy: false, why: 'nothing to ask'};
+  function page() {
+    const fixture = TestBed.createComponent(WatchlistTableComponent);
+    fixture.componentRef.setInput('shows', 'portfolio');
+    fixture.detectChanges();
+    const buy = fixture.debugElement.query(By.directive(PortfolioTableComponent)).componentInstance as PortfolioTableComponent;
+    const ai = TestBed.inject(PortfolioAiService);
+    spyOn(buy, 'askAi');
+    // The question about what is held is taken, and answered when the test says so (`onPortfolioAi`).
+    const asked = spyOn(ai, 'askAbout').and.returnValue(of('asking'));
+    return {fixture, it: fixture.componentInstance, buy, asked, hidden: fixture.componentInstance as unknown as { onPortfolioAi(asking: boolean): void }};
+  }
+
+  // One table (prototype 4, layout U; the owner, 2026-11-29: "the portfolio needs to clearly show positions plus
+  // sugestion and new additions if any"): the box "What you own" and the box "This week's buy" are its parts now.
+  it('places the bar once, and one table in the box for what there is to do', () => {
+    const {fixture} = page();
+    const view = (fixture.nativeElement as HTMLElement).querySelector('.view-portfolio')!;
+    expect(Array.from(view.querySelectorAll('app-positions-card')).map(it => it.getAttribute('part'))).toEqual(['bar']);
+    expect(view.querySelector('app-buy-move')).withContext('the buy is a part of the table').toBeNull();
+    // One box for what there is to do: the two steps of the plan no row can say, the table, the notes on buying.
+    expect(Array.from(view.querySelector('section.todo-box')!.children).map(it => it.tagName.toLowerCase()))
+      .toEqual(['app-plan-card', 'app-portfolio-table', 'app-plan-card']);
+    expect(view.querySelector('section.todo-box')!.getAttribute('aria-labelledby')).withContext('named by the line in the strip').toBe('todo-lead');
+    expect(view.querySelectorAll('#todo-lead').length).toBe(1);
+  });
+
+  // What there is to do is named once, at the top of the box: the plan's steps about holdings that ask for something,
+  // then how many stocks "This week's buy" buys here. The plan's own BUY line is gone: the buy is the BUY.
+  it('names what there is to do once, at the top of the box, and says so when there is nothing', () => {
+    const {fixture, it: view} = page();
+    const lead = () => ((fixture.nativeElement as HTMLElement).querySelector('.todo-lead')!.textContent ?? '').replace(/\s+/g, ' ').trim();
+    expect(lead()).withContext('while the first prices arrive').toBe('Your portfolio');
+    const step = (kind: string, verb: string, symbols: string[]) => ({kind, verb, text: 'What to do.', why: 'Why.', items: symbols.map(symbol => ({symbol}))});
+    spyOnProperty(view, 'working').and.returnValue(false);
+    Object.assign(view, {
+      plan: [step('trim', 'SELL SOME', ['AAA']), step('buy', 'BUY', []), step('level', 'YOUR LEVEL', ['BBB']), step('hold', 'KEEP', ['CCC'])],
+      moveShown: {buys: [{symbol: 'DDD', amount: 500}, {symbol: 'EEE', amount: 400}], ask: {can: false, busy: false, why: ''}},
+    });
+    fixture.detectChanges();
+    expect(lead()).toBe('To do: SELL SOME 1 stock · BUY 2 stocks');
+    // The tab of the portfolio shown says the same as that line (its dots, and the words at the pointer).
+    expect(view.tabsToDo[view.shownId]).toEqual({kinds: ['trim', 'buy'], says: 'to do: SELL SOME 1 stock, BUY 2 stocks'});
+    expect(view.tabsToDo).withContext('the same object while nothing changed').toBe(view.tabsToDo);
+    Object.assign(view, {plan: [step('hold', 'KEEP', ['CCC'])], moveShown: {buys: [], ask: {can: false, busy: false, why: ''}}});
+    fixture.detectChanges();
+    expect(lead()).toBe('Nothing to do today');
+    expect(view.tabsToDo[view.shownId]).toEqual({kinds: [], says: 'nothing to do today'});
+    // Whatever else the plan asks (a limit to set) is in the heading as it is on the tab: "Nothing to do today" stood
+    // over an amber dot.
+    Object.assign(view, {plan: [step('setup', 'YOUR LIMIT', []), step('hold', 'KEEP', ['CCC'])]});
+    fixture.detectChanges();
+    expect(lead()).toBe('To do: YOUR LIMIT');
+    expect(view.tabsToDo[view.shownId]).toEqual({kinds: ['setup'], says: 'to do: YOUR LIMIT'});
+    Object.assign(view, {moveShown: {buys: [{symbol: 'DDD', amount: 500}], ask: {can: false, busy: false, why: ''}}});
+    fixture.detectChanges();
+    expect(lead()).toBe('To do: YOUR LIMIT · BUY 1 stock');
+    Object.assign(view, {plan: [step('hold', 'KEEP', ['CCC'])], moveShown: {buys: [], ask: {can: false, busy: false, why: ''}}});
+    fixture.detectChanges();
+    // What the buy buys in another portfolio counted is in the table under it, so it is named here too.
+    Object.assign(view, {moveShown: {buys: [], ask: {can: false, busy: false, why: ''}, elsewhere: [{name: 'Savings', count: 2}]}});
+    fixture.detectChanges();
+    expect(lead()).toBe('To do: BUY 2 stocks in Savings');
+    expect(view.tabsToDo[view.shownId].kinds).withContext('a purchase in another portfolio is not this tab\'s').toEqual([]);
+    Object.assign(view, {moveShown: {buys: [{symbol: 'DDD', amount: 500}], ask: {can: false, busy: false, why: ''}, elsewhere: [{name: 'Savings', count: 1}]}});
+    fixture.detectChanges();
+    expect(lead()).toBe('To do: BUY 1 stock · BUY 1 stock in Savings');
+  });
+
+  it('asks the buy alone when only the buy can be asked', () => {
+    const {it: view, buy, asked} = page();
+    view.ask = oneAsk(yes, no);
+    view.askTheAi();
+    expect(buy.askAi).toHaveBeenCalledTimes(1);
+    expect(asked).not.toHaveBeenCalled();
+  });
+
+  it('asks about the holdings first, and the buy once that is answered', () => {
+    const {it: view, buy, asked, hidden} = page();
+    view.ask = oneAsk(yes, yes);
+    view.askTheAi();
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(buy.askAi).not.toHaveBeenCalled();
+    expect(view.ask.busy).withContext('grey while either answers').toBeTrue();
+    hidden.onPortfolioAi(true);
+    expect(buy.askAi).not.toHaveBeenCalled();
+    hidden.onPortfolioAi(false);
+    expect(buy.askAi).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks about the holdings alone when the buy is answered already', () => {
+    const {it: view, buy, asked, hidden} = page();
+    view.ask = oneAsk(no, yes);
+    view.askTheAi();
+    hidden.onPortfolioAi(true);
+    hidden.onPortfolioAi(false);
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(buy.askAi).not.toHaveBeenCalled();
+  });
+
+  // A question that is not taken does not leave the button grey for good: the AI was busy with another question, is
+  // not set up on this computer, or refused. Only a refusal goes on to the buy; a busy reader would refuse that too.
+  it('gives the button back when the question about the holdings is not taken', () => {
+    for (const [step, thenBuy] of [['busy', 0], ['not-installed', 0], ['failed', 1]] as const) {
+      TestBed.resetTestingModule();
+      TestBed.configureTestingModule({imports: [WatchlistTableComponent, HttpClientTestingModule, NoopAnimationsModule]});
+      const {it: view, buy, asked} = page();
+      asked.and.returnValue(of(step));
+      view.ask = oneAsk(yes, yes);
+      view.askTheAi();
+      expect(view['standsBusy']).withContext(step).toBeFalse();
+      expect(view['run']).withContext(step).toBeUndefined();
+      expect(view.ask.busy).withContext(step).toBeFalse();
+      expect(buy.askAi).withContext(step).toHaveBeenCalledTimes(thenBuy);
+    }
+  });
+
+  // A review, 2026-11-30: what is sent could not be put together (the day's prices failed to load), the question
+  // ended in an error nothing caught, and the button stayed grey until the page was loaded again.
+  it('gives the button back when the question about the holdings could not be put together', () => {
+    const {it: view, buy, asked} = page();
+    asked.and.returnValue(throwError(() => new Error('no prices')));
+    view.ask = oneAsk(yes, yes);
+    view.askTheAi();
+    expect(view['standsBusy']).toBeFalse();
+    expect(view['run']).toBeUndefined();
+    expect(view.ask.busy).toBeFalse();
+    expect(buy.askAi).not.toHaveBeenCalled();
+  });
+
+  // The same review: the answer about one portfolio started the buy's question about whichever was shown by then.
+  it('does not ask about the buy of another portfolio once the holdings are answered', () => {
+    const {it: view, buy, hidden} = page();
+    view.ask = oneAsk(yes, yes);
+    view.askTheAi();
+    hidden.onPortfolioAi(true);
+    view['run']!.portfolio = 'the portfolio shown a minute ago';
+    hidden.onPortfolioAi(false);
+    expect(buy.askAi).not.toHaveBeenCalled();
+    expect(view['run']).toBeUndefined();
+    expect(view.ask.busy).toBeFalse();
+  });
+
+  // And an answer that stops before the server took this window's question (another window's question ended) starts
+  // nothing: the buy waits for the answer to the question this window asked.
+  it('waits with the buy until its own question about the holdings was taken and answered', () => {
+    const {it: view, buy, asked, hidden} = page();
+    const taken = new Subject<AiStep>();
+    asked.and.returnValue(taken);
+    view.ask = oneAsk(yes, yes);
+    view.askTheAi();
+    hidden.onPortfolioAi(false);
+    expect(buy.askAi).withContext('not taken yet').not.toHaveBeenCalled();
+    taken.next('asking');
+    hidden.onPortfolioAi(true);
+    hidden.onPortfolioAi(false);
+    expect(buy.askAi).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks only what it is told to when the page asks by itself, and the buy by the look-first way of the table', () => {
+    const {it: view, buy, asked} = page();
+    const itself = spyOn(buy, 'askUnlessAnswered');
+    view.ask = oneAsk(yes, yes);
+    view.askTheAi({stands: false, move: true}, {move: 'move:p1:the buy shown', fingerprint: 'the buy shown', storage: undefined});
+    expect(asked).not.toHaveBeenCalled();
+    expect(itself).toHaveBeenCalledTimes(1);
+    expect(itself.calls.mostRecent().args[0]).withContext('the buy it means').toBe('the buy shown');
+    expect(buy.askAi).withContext('the way a click asks').not.toHaveBeenCalled();
+  });
+});
+
+// The owner, 2026-11-29: "AI needs to trigger automatically so that I don't have to click the button". The page asks
+// by itself a few seconds after the last change, what is out of date and no more, each thing once.
+describe('WatchlistTableComponent: the Portfolio view asks its AI by itself', () => {
+  const yes = {can: true, busy: false, why: ''};
+  const no = {can: false, busy: false, why: 'nothing to ask'};
+  function page(on: boolean) {
+    localStorage.clear();
+    TestBed.configureTestingModule({
+      imports: [WatchlistTableComponent, HttpClientTestingModule, NoopAnimationsModule],
+      providers: on ? [{provide: AUTO_ASK, useValue: true}] : [],
+    });
+    const fixture = TestBed.createComponent(WatchlistTableComponent);
+    fixture.componentRef.setInput('shows', 'portfolio');
+    fixture.detectChanges();
+    const view = fixture.componentInstance;
+    const buy = fixture.debugElement.query(By.directive(PortfolioTableComponent)).componentInstance as PortfolioTableComponent;
+    spyOn(buy, 'askAi');
+    // By itself the page asks through the table's look-first way; here the server keeps no answer, so it asks.
+    const itself = spyOn(buy, 'askUnlessAnswered').and.callFake((_?: string, told?: (step: AiStep | 'answered' | 'gone') => void) => told?.('asking'));
+    const ai = TestBed.inject(PortfolioAiService);
+    const asked = spyOn(ai, 'askAbout').and.returnValue(of('asking'));
+    const looked = spyOn(ai, 'refresh').and.returnValue(of(undefined));
+    spyOnProperty(view, 'working').and.returnValue(false);
+    // A buy that can be asked about, as "This week's buy" says it; nothing held, so no reading of holdings is wanted.
+    const offer = (key: string, can = true) => {
+      Object.assign(view, {moveShown: {buys: [{symbol: 'AAA', amount: 500}], ask: can ? yes : no, askKey: key}});
+      view['refreshAsk']();
+    };
+    return {fixture, view, buy, itself, asked, looked, offer};
+  }
+
+  it('asks nothing by itself unless the app turns it on', fakeAsync(() => {
+    const {buy, itself, asked, looked, offer} = page(false);
+    offer('p1=50|p1:AAA');
+    tick(SETTLE_MS * 3);
+    expect(buy.askAi).not.toHaveBeenCalled();
+    expect(itself).not.toHaveBeenCalled();
+    expect(asked).not.toHaveBeenCalled();
+    expect(looked).not.toHaveBeenCalled();
+  }));
+
+  it('asks about a buy once it has stood for a few seconds, and never the same buy twice', fakeAsync(() => {
+    const {view, buy, itself, looked, offer} = page(true);
+    offer('p1=50|p1:AAA');
+    tick(SETTLE_MS - 500);
+    expect(itself).withContext('not while it may still change').not.toHaveBeenCalled();
+    offer('p1=60|p1:AAA');
+    tick(SETTLE_MS - 500);
+    expect(itself).withContext('the wait starts again with every change').not.toHaveBeenCalled();
+    tick(500);
+    expect(itself).toHaveBeenCalledTimes(1);
+    // First it looked at what the server keeps: another window may have asked meanwhile.
+    expect(looked).toHaveBeenCalledTimes(1);
+    expect(buy.askAi).withContext('a click\'s way of asking is not the page\'s own').not.toHaveBeenCalled();
+    // The same buy again (the answer failed, the page was looked at again): not asked a second time by itself.
+    offer('p1=60|p1:AAA');
+    tick(SETTLE_MS * 2);
+    expect(itself).toHaveBeenCalledTimes(1);
+    expect(looked).withContext('nothing wanted: the server is not asked either').toHaveBeenCalledTimes(1);
+    // Another buy is another question.
+    offer('p1=60|p1:BBB');
+    tick(SETTLE_MS);
+    expect(itself).toHaveBeenCalledTimes(2);
+    view.ngOnDestroy();
+  }));
+
+  it('asks at most three buys a day by itself: the button asks beyond that', fakeAsync(() => {
+    const {view, buy, itself, offer} = page(true);
+    for (const key of ['a', 'b', 'c', 'd', 'e']) {
+      offer(`p1=50|p1:${key}`);
+      tick(SETTLE_MS);
+    }
+    expect(itself).toHaveBeenCalledTimes(3);
+    view.askTheAi();
+    expect(buy.askAi).withContext('a click still asks, at once').toHaveBeenCalledTimes(1);
+    view.ngOnDestroy();
+  }));
+
+  // Another window asked about this very buy since this one looked: the table takes that answer, nothing is asked,
+  // and nothing is counted against the day.
+  it('does not count a buy that turned out to be answered already', fakeAsync(() => {
+    const {view, itself, offer} = page(true);
+    itself.and.callFake((_?: string, told?: (step: AiStep | 'answered' | 'gone') => void) => told?.('answered'));
+    for (const key of ['a', 'b', 'c', 'd']) {
+      offer(`p1=50|p1:${key}`);
+      tick(SETTLE_MS);
+    }
+    expect(itself).withContext('none of them was a question that went out').toHaveBeenCalledTimes(4);
+    view.ngOnDestroy();
+  }));
+
+  // A review, 2026-11-30: a buy the AI was too busy for was counted as asked and never asked again by itself.
+  it('asks a buy again once the AI may be free, when it was busy with another question, and counts it only once it went out', fakeAsync(() => {
+    const {view, itself, offer} = page(true);
+    itself.and.callFake((_?: string, told?: (step: AiStep | 'answered' | 'gone') => void) => told?.('busy'));
+    offer('p1=50|p1:AAA');
+    tick(SETTLE_MS);
+    expect(itself).toHaveBeenCalledTimes(1);
+    expect(itself.calls.mostRecent().args[0]).withContext('the buy it means, by its fingerprint').toBe('p1=50|p1:AAA');
+    expect(localStorage.getItem(AUTO_COUNTS_KEY)).withContext('nothing went out').toBeNull();
+    tick(BUSY_RETRY_MS - 1000);
+    expect(itself).withContext('not before the AI may be free').toHaveBeenCalledTimes(1);
+    itself.and.callFake((_?: string, told?: (step: AiStep | 'answered' | 'gone') => void) => told?.('asking'));
+    tick(1000 + SETTLE_MS);
+    expect(itself).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(localStorage.getItem(AUTO_COUNTS_KEY)!).counts).toEqual({'move:p1': 1});
+    view.ngOnDestroy();
+    flush();
+  }));
+
+  // The buy shown is another one by the time its turn comes: nothing is asked in its place, and the first is not
+  // held to have been asked.
+  it('may ask a buy later that was gone when its turn came', fakeAsync(() => {
+    const {view, itself, offer} = page(true);
+    itself.and.callFake((_?: string, told?: (step: AiStep | 'answered' | 'gone') => void) => told?.('gone'));
+    offer('p1=50|p1:AAA');
+    tick(SETTLE_MS);
+    expect(itself).toHaveBeenCalledTimes(1);
+    offer('p1=50|p1:AAA');
+    tick(SETTLE_MS);
+    expect(itself).withContext('its turn comes again').toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem(AUTO_COUNTS_KEY)).toBeNull();
+    view.ngOnDestroy();
+  }));
+
+  it('does not ask while the Watchlist is the view shown, and asks once the Portfolio view is back', fakeAsync(() => {
+    const {fixture, view, itself, offer} = page(true);
+    fixture.componentRef.setInput('shows', 'watchlist');
+    fixture.detectChanges();
+    offer('p1=50|p1:AAA');
+    tick(SETTLE_MS * 2);
+    expect(itself).not.toHaveBeenCalled();
+    fixture.componentRef.setInput('shows', 'portfolio');
+    fixture.detectChanges();
+    tick(SETTLE_MS);
+    expect(itself).toHaveBeenCalledTimes(1);
+    view.ngOnDestroy();
+    flush();
+  }));
+
+  it('asks nothing once the page is gone', fakeAsync(() => {
+    const {view, itself, looked, offer} = page(true);
+    offer('p1=50|p1:AAA');
+    view.ngOnDestroy();
+    tick(SETTLE_MS * 2);
+    expect(itself).not.toHaveBeenCalled();
+    expect(looked).not.toHaveBeenCalled();
+  }));
 });

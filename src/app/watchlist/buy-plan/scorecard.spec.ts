@@ -17,6 +17,8 @@ describe('scoreOf', () => {
       const s = scoreOf({...base, beyondTests: true});
       expect(s.tested).toBeCloseTo(100 - 49.2 + 4.8 - 25, 6);
       expect(s.notes.tested).toContain('beyond what the tests saw');
+      // The reason names the bad case; the typical one still counts in the score but is not shown (the owner, 2026-11-29: "worst and best case should be sufficient").
+      expect(s.notes.tested.join(' ')).not.toMatch(/typical/i);
     });
   });
 
@@ -25,6 +27,15 @@ describe('scoreOf', () => {
       expect(scoreOf({...base, correlationWithOwned: 0.2}).fit).toBeCloseTo(80, 6);
       expect(scoreOf({...base, correlationWithOwned: 0.7}).fit).toBeCloseTo(30, 6);
       expect(scoreOf({...base, correlationWithOwned: -0.3}).fit).toBe(100);
+    });
+
+    // A review found "moved with what you own at 0.22" to be jargon: the note says it in words.
+    it('says in words how closely the stock moved with what is owned', () => {
+      const note = (r: number) => scoreOf({...base, correlationWithOwned: r}).notes.fit[0];
+      expect(note(-0.3)).toBe('moved apart from what you own');
+      expect(note(0.22)).toBe('moved little with what you own');
+      expect(note(0.45)).toBe('moved partly with what you own');
+      expect(note(0.7)).toBe('moved closely with what you own');
     });
 
     it('counts a stock with nothing owned to compare as half-way', () => {
@@ -36,9 +47,19 @@ describe('scoreOf', () => {
       expect(s.fit).toBeCloseTo(80 - 30, 6);
       expect(s.notes.fit.join(' ')).toContain('8% of the portfolio already');
     });
+
+    it('names where the share already owned was counted, when other portfolios count too', () => {
+      const s = scoreOf({...base, ownedShare: 0.08, ownedWhere: 'the 3 portfolios counted'});
+      expect(s.notes.fit.join(' ')).toContain('8% of the 3 portfolios counted already in it');
+    });
   });
 
   describe('context part', () => {
+    // "rating 1.4" alone did not say which end is good (a blind review, 2026-11-29).
+    it('says which end of the analysts\' rating is the good one', () => {
+      expect(scoreOf({...base, context: {rating: 1.4}}).notes.context).toContain('analysts rate it 1.4 (1 best, 5 worst)');
+    });
+
     it('starts at 50 and adds analysts\' target and rating', () => {
       expect(scoreOf(base).context).toBe(50);
       expect(scoreOf({...base, context: {targetPercent: 60, rating: 1}}).context).toBeCloseTo(85, 6);

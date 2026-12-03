@@ -241,13 +241,13 @@ export const PICK_HELP = '"1st of A": its first buy of group A\'s stocks it comp
  * found some 95, a wall; a review of the page's words the same day counted 69 with that line).
  */
 export const VIEW_HELP = 'The AI\'s view; it changes nothing else. ' + PICK_HELP;
-export const COMPARING = (letter: string): string => `Comparing group ${letter}…`;
+export const COMPARING = (letter: string): string => `Comparing group ${letter}`;
 /** "Group A could not be compared: The AI took too long and was stopped. Ask again." */
 export function compareFailureText(letter: string, reason: string): string {
   return `Group ${letter} could not be compared: ${viewFailureText(reason)}`;
 }
 export const ASK_BUTTON = (stocks: number): string => stocks === 1 ? 'Ask AI about this one' : `Ask AI about these ${stocks}`;
-export const ASKING = (done: number, stocks: number): string => `Asking AI… ${done} of ${stocks}`;
+export const ASKING = (done: number, stocks: number): string => `Asking AI: ${done} of ${stocks}`;
 /** Where the pointer rests on the button, or the keyboard reaches it: who is asked what, what it costs in time. */
 /** Under the pointer on "Ask AI": at most 50 words (review 22, 2026-11-28, found some 80). */
 export const ASK_TIP = 'The AI (Claude Code on this computer) reads each stock\'s figures and news and says buy some, wait or avoid, with a ' +
@@ -685,6 +685,11 @@ function markedIfCut(short: string): string {
   return NO_PHRASE_ENDS_ON.has(last) ? `${short.trim()}…` : short;
 }
 
+/** A view's few words of why as its row shows them: without its own word in front, with "…" when they were cut short. */
+export function shortSaid(view: View): string {
+  return markedIfCut(withoutWord(view.short, view.view));
+}
+
 /**
  * Under the pointer of a stock the AI was not asked about yet (a review, 2026-11-28: the dash said nothing, even in a
  * list asked on a day). "Ask AI" asks about up to 10 stocks a time (tools/claude/claude-view.js, MAX_STOCKS).
@@ -708,7 +713,7 @@ export function cellOf(view: View | undefined, today: string, _held: boolean, fa
     ...(pick ? [pickSentence(pick)] : []),
   ].join(' ');
   return {
-    word: view.view, short: markedIfCut(withoutWord(view.short, view.view)), tip, stale, from: stale ? `from ${shortDay(view.day)}` : '',
+    word: view.view, short: shortSaid(view), tip, stale, from: stale ? `from ${shortDay(view.day)}` : '',
     // A place only where the stock is in a group today: "1st of its group" named a group the page no longer shows
     // (review 23, 2026-11-28). The pointer still says what was compared, and the order.
     ...(pick?.place && pick.letterNow ? {place: {at: PLACES[pick.place - 1], of: `of ${pick.letterNow}`}} : {}),

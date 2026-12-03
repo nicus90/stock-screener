@@ -91,7 +91,7 @@ describe('planFor (the plan for one portfolio, from what the page knows today)',
     const plan = planFor(portfolio([{symbol: 'NVDA', shares: 10, price: 100}], {cash: 5000}), context());
     expect(plan.view.portfolioValue).toBe(5800);
     expect(kinds(plan.steps)).toEqual(['buy', 'spread', 'hold']);
-    expect(step(plan.steps, 'buy').text).toBe('1 stock could be added: see "Could add" for its size.');
+    expect(step(plan.steps, 'buy').text).toBe('1 stock could be added: "This week\'s buy" sizes it.');
     expect(step(plan.steps, 'buy').items).withContext('the line lists no stock').toEqual([]);
     // AMD beside NVDA, both calm, split as if there were three stocks (the third counts as one in between):
     // 31 / 86 of the portfolio, $2,091. In a bad half-year (24%) that would cost $502.
@@ -110,7 +110,7 @@ describe('planFor (the plan for one portfolio, from what the page knows today)',
     expect(planFor(portfolio([], {cash: 1000}), context()).recommendations[0].fit).withContext('nothing held').toBeUndefined();
   });
 
-  it('hands on what its sizes were worked out from, for "Could add" to split the cash between the stocks ticked', () => {
+  it('hands on what its sizes were worked out from, for "This week\'s buy" to split the cash between the stocks ticked', () => {
     // The same portfolio: 800 in NVDA and 5,000 in cash.
     const plan = planFor(portfolio([{symbol: 'NVDA', shares: 10, price: 100}], {cash: 5000}), context());
     expect(plan.sizing!.portfolioValue).toBe(5800);
@@ -130,7 +130,7 @@ describe('planFor (the plan for one portfolio, from what the page knows today)',
 
   // One rule said in two places: SELL SOME on the plan card, and the line about selling in "Could add", which works
   // it out again from what the sizes are worked out from. The two have to name the same stocks and amounts.
-  it('gives "Could add" the same stocks to sell some of as SELL SOME names, with the same amounts to keep', () => {
+  it('gives "This week\'s buy" the same stocks to sell some of as SELL SOME names, with the same amounts to keep', () => {
     // 100 NVDA at 80 = 8,000, plus 2,000 in cash: worth 10,000. The limit, 10%, is 1,000. A calm stock could lose
     // 24%: 1,920 on 8,000. 4,167 of it fits the limit.
     const plan = planFor(portfolio([{symbol: 'NVDA', shares: 100, price: 100}], {cash: 2000}), context());
@@ -156,25 +156,11 @@ describe('planFor (the plan for one portfolio, from what the page knows today)',
     expect(step(mixed.steps, 'trim').items).toEqual(toSell(mixed.sizing).map(it => ({symbol: it.symbol, label: `keep ${money(it.keep)}`})));
   });
 
-  it('works the first of them out in words, for "Could add" to show under its table', () => {
-    // The same portfolio: worth 5,800, and AMD would take 31 / 86 of it beside NVDA, as one of three.
-    const plan = planFor(portfolio([{symbol: 'NVDA', shares: 10, price: 100}], {cash: 5000}), context());
-    expect(plan.reading!.title).toBe('For example, the first row: AMD');
-    expect(plan.reading!.lines.map(it => it.label)).toEqual(['Size', 'Bad case', 'Typical', 'Good case']);
-    expect(plan.reading!.lines[0].text).toBe(
-      "$2,091 is 36.0% of what this portfolio is worth today ($5,800). With AMD it would hold 2 stocks, but the tests held 3 or " +
-      "more: this is AMD's share as one of 3, if a bad half-year were to cost the same on each.");
-    expect(plan.reading!.lines[1].text).toBe(
-      'In tests, 1 in 10 stocks marked DIP BUY that swing as much as AMD lost 24% or more after 6 months. ' +
-      'On $2,091 that is −$502, within the $580 you accept to lose on one stock.');
-    expect(planFor({v: 1, positions: {}}, context()).reading).withContext('worth nothing: there is no size to work out').toBeUndefined();
-  });
-
   it('sizes a stock for a portfolio that does not own it, also when another portfolio does', () => {
     // 1,000 in cash and nothing else: a calm stock would take 31 / 79 of it, $392. The limit (10%, so 417 of it) allows that.
     const plan = planFor(portfolio([], {cash: 1000}), context());
     expect(kinds(plan.steps)).toEqual(['buy', 'spread']);
-    expect(step(plan.steps, 'buy').text).toBe('2 stocks could be added: see "Could add" for the size of each.');
+    expect(step(plan.steps, 'buy').text).toBe('2 stocks could be added: "This week\'s buy" picks among them and sizes each.');
     expect(plan.recommendations.map(it => [it.symbol, sizeLabel(it.size!)])).toEqual([['AMD', '39.2% ($392)'], ['NVDA', '39.2% ($392)']]);
     expect(plan.additions).toEqual([]);
   });

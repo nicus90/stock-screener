@@ -73,20 +73,21 @@ describe('PlanCardComponent: what the plan did in its test, as figures', () => {
   }
   const said = (el?: Element | null) => (el?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-  it('shows the same strip as the Watchlist: of what, then six figures with their names, the risk among them', () => {
+  it('shows the same strip as the Watchlist: of what, then five figures with their names, the risk among them', () => {
     const el = shown(), strip = testedStrip();
     expect(said(el.querySelector('.record .tested-title'))).toBe(strip.title);
     expect(strip.title).toMatch(/^In tests on \d+ new stocks, over 6 months$/);
     const figures = Array.from(el.querySelectorAll('.record dl.facts > div'));
     expect(figures.map(it => [said(it.querySelector('dt')), said(it.querySelector('dd'))])).toEqual(strip.figures.map(it => [it.label, it.value]));
-    expect(figures.map(it => said(it.querySelector('dt')))).toEqual(['DIP BUY, on average', 'DIP BUY, the typical one', 'The market', 'Against the market', 'Beat the market', '1 in 10 DIP BUYs lost']);
-    expect(figures.map(it => it.classList.contains('risk'))).withContext('the loss is one of the figures, and marked as the risk').toEqual([false, false, false, false, false, true]);
+    expect(figures.map(it => said(it.querySelector('dt')))).toEqual(['DIP BUY, on average', 'The market', 'Against the market', 'Beat the market', '1 in 10 DIP BUYs lost']);
+    expect(figures.map(it => it.classList.contains('risk'))).withContext('the loss is one of the figures, and marked as the risk').toEqual([false, false, false, false, true]);
   });
 
-  // At a 1,100 window five figures stood on the first line and the risk alone on the second: the six stand on one
-  // line where they fit, and as two rows of three where they do not (as "Dip candidates" sets the same strip).
-  for (const [width, rows] of [[1400, [6]], [1000, [3, 3]], [720, [3, 3]]] as const) {
-    it(`sets the six figures as ${rows.join(' and ')} in a box of ${width}px`, () => {
+  // At a 1,100 window five figures stood on the first line and the risk alone on the second: the figures stand on one
+  // line where they fit, and in rows of three where they do not (as "Dip candidates" sets the same strip). Five since
+  // the owner had "the typical one" taken out (2026-11-29): the comparison with the market on the first row.
+  for (const [width, rows] of [[1400, [5]], [1000, [3, 2]], [720, [3, 2]]] as const) {
+    it(`sets the five figures as ${rows.join(' and ')} in a box of ${width}px`, () => {
       const el = shown();
       el.style.display = 'block';
       el.style.width = `${width}px`;
@@ -161,21 +162,20 @@ describe('PlanCardComponent, as shown', () => {
     expect(verbs(el)).toEqual([]);
   });
 
-  // On a laptop the box the BUY line points to is two screens down. Its name in the sentence is the way there;
-  // the sentence itself reads as it did.
-  it('makes the name of the "Could add" box, where a line says it, a jump to that box', () => {
+  // A line that names "This week's buy" in quotes makes the name the way there; the sentence reads as it did. (Until
+  // 2026-11-29 a line could also name "Could add", a box that is folded into "This week's buy".)
+  it('makes the name of "This week\'s buy", where a line says it, a jump to that box', () => {
     const fixture = TestBed.createComponent(PlanCardComponent);
-    const sentence = '2 stocks could be added: see "Could add" for the size of each.';
+    const sentence = '2 stocks could be added: "This week\'s buy" picks among them and sizes each.';
     Object.assign(fixture.componentInstance, {steps: [{...step('buy'), text: sentence}, step('timing')]});
     let asked = 0;
-    fixture.componentInstance.couldAdd.subscribe(() => asked++);
+    fixture.componentInstance.buyMove.subscribe(() => asked++);
     fixture.detectChanges();
     const el: HTMLElement = fixture.nativeElement;
     const lines = Array.from(el.querySelectorAll('.step .text'));
     expect(lines.map(it => it.textContent?.replace(/\s+/g, ' ').trim())).toEqual([sentence, 'What to do.']);
-
     const jump = lines[0].querySelector('button') as HTMLButtonElement;
-    expect(jump.textContent?.trim()).toBe('"Could add"');
+    expect(jump.textContent?.trim()).toBe('"This week\'s buy"');
     expect(lines[1].querySelector('button')).withContext('a line that names no box has nothing to press').toBeNull();
     jump.click();
     expect(asked).toBe(1);
@@ -197,7 +197,7 @@ describe('PlanCardComponent, as shown', () => {
   // between a press and its release can be clicked, and the same fault had made a table of the Watchlist dead.
   it('builds nothing anew when the page is looked at again: the lead, the lines and their stocks stay the same nodes', () => {
     const fixture = TestBed.createComponent(PlanCardComponent);
-    const sentence = '2 stocks could be added: see "Could add" for the size of each.';
+    const sentence = '2 stocks could be added: "This week\'s buy" picks among them and sizes each.';
     Object.assign(fixture.componentInstance, {
       steps: [{...step('trim'), items: [{symbol: 'ACME', label: 'keep $590'}]}, step('timing'), {...step('buy'), text: sentence}],
     });
@@ -273,5 +273,61 @@ describe('PlanCardComponent: when the plan cannot be worked out', () => {
     const {el} = shown('');
     expect(el.querySelector('.instead')).toBeNull();
     expect(el.querySelector('.waiting')!.textContent).toContain('Working it out');
+  });
+});
+
+// The Portfolio view places the plan's lines three times, each beside what it is about (the owner, 2026-11-29: "a
+// clean view of the portfolio - no noise"): `only` says which lines a placement shows.
+describe('PlanCardComponent, placed with some of the lines', () => {
+  const step = (kind: StepKind, verb: string, text: string, items: { symbol: string, label?: string }[] = []): PlanStep => ({kind, verb, text, why: 'Why.', items});
+  const steps: PlanStep[] = [
+    step('news', "WHAT'S NEW", 'Nothing changed since yesterday.'),
+    step('setup', 'YOUR LIMIT', 'Set "Most I can lose on one stock": until then the plan assumes $4,000.'),
+    step('trim', 'SELL SOME', 'It could lose more than your limit. Sell it down to the amount shown.', [{symbol: 'AAA', label: 'keep $9,750'}]),
+    step('buy', 'BUY', '4 stocks could be added.'),
+    step('timing', 'GOOD TIME', 'Market fear high: in the past, the better time to buy.'),
+    step('hold', 'KEEP', 'Keep these for 6 months.', [{symbol: 'BBB'}]),
+  ];
+  function placed(inputs: Partial<PlanCardComponent>): HTMLElement {
+    TestBed.configureTestingModule({imports: [PlanCardComponent]});
+    const fixture = TestBed.createComponent(PlanCardComponent);
+    Object.entries({steps, ...inputs}).forEach(([name, value]) => fixture.componentRef.setInput(name, value));
+    fixture.detectChanges();
+    return fixture.nativeElement;
+  }
+  const verbs = (el: HTMLElement) => Array.from(el.querySelectorAll('.steps .plan-verb')).map(it => it.textContent?.trim());
+
+  it('shows only the lines of the kinds asked for, without a lead of its own', () => {
+    const el = placed({only: ['missing', 'trim', 'review', 'level', 'order'], record: false});
+    expect(verbs(el)).toEqual(['SELL SOME']);
+    expect(el.querySelector('.count')).toBeNull();
+    expect(el.querySelector('.record')).toBeNull();
+    expect(el.textContent).toContain('keep $9,750');
+  });
+
+  it('leaves out the line about what changed on a day nothing did, and shows it on a day something did', () => {
+    expect(verbs(placed({only: ['news', 'setup'], record: false}))).toEqual(['YOUR LIMIT']);
+    TestBed.resetTestingModule();
+    const changed = [step('news', "WHAT'S NEW", 'AAA is marked DIP BUY since yesterday.'), ...steps.slice(1)];
+    expect(verbs(placed({steps: changed, only: ['news', 'setup'], record: false}))).toEqual(["WHAT'S NEW", 'YOUR LIMIT']);
+  });
+
+  it('never shows the BUY line where it is not asked for: "This week\'s buy" is the buy', () => {
+    const el = placed({only: ['reserve', 'timing', 'spread']});
+    expect(verbs(el)).toEqual(['GOOD TIME']);
+    expect(el.querySelector('.record')).withContext('what the plan did in its test, under the notes on buying').not.toBeNull();
+  });
+
+  it('says nothing at all while it has no line: no "nothing to do", no "working"', () => {
+    const el = placed({steps: [steps[5]], only: ['trim'], record: false});
+    expect(el.textContent?.trim()).toBe('');
+    TestBed.resetTestingModule();
+    expect(placed({only: ['trim'], record: false, loading: true}).textContent?.trim()).toBe('');
+  });
+
+  it('still says, with "Try again", when the plan cannot be worked out', () => {
+    const el = placed({only: ['news', 'setup'], record: false, loading: true, instead: 'No price arrived.'});
+    expect(el.querySelector('[role="alert"]')?.textContent).toContain('No price arrived.');
+    expect(el.querySelector('button.again')).not.toBeNull();
   });
 });

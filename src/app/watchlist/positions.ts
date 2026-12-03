@@ -13,8 +13,68 @@ export type Position = {
   day?: string
 };
 
+/** A purchase recorded from "This week's buy": what it cost, and the day it was recorded. */
+export type WeekBuy = { symbol: string, dollars: number, day: string };
+
+/** How long a purchase recorded from "This week's buy" counts as this week's. */
+export const WEEK_DAYS = 7;
+
+/** The purchases of the past `WEEK_DAYS` days, today's included; none for none. */
+/**
+ * The week's buys, never more than what is still held of a stock at what was paid: a stock bought and sold again
+ * within the week is not this week's buy. A sale takes the older shares first, so the week's purchase goes last. (A
+ * sale left the week's buy standing: the stock was offered no more and its bad case stayed in the week's loss
+ * budget while none of it was held.) The portfolio given is not changed.
+ */
+export function weekBuysHeld(portfolio: Portfolio): Portfolio {
+  if (!portfolio.weekBuys?.length) {
+    return portfolio;
+  }
+  const room = new Map<string, number>();
+  const kept: WeekBuy[] = [];
+  // The newest purchases are the ones still held: the list is gone through from its end.
+  [...portfolio.weekBuys].reverse().forEach(buy => {
+    const held = portfolio.positions[buy.symbol];
+    const left = room.get(buy.symbol) ?? (held ? held.shares * held.price : 0);
+    const dollars = Math.round(Math.min(buy.dollars, Math.max(0, left)) * 100) / 100;
+    room.set(buy.symbol, left - dollars);
+    if (dollars > 0) {
+      kept.unshift(dollars === buy.dollars ? buy : {...buy, dollars});
+    }
+  });
+  if (kept.length === portfolio.weekBuys.length && kept.every((buy, i) => buy === portfolio.weekBuys![i])) {
+    return portfolio;
+  }
+  const {weekBuys, ...rest} = portfolio;
+  return kept.length ? {...rest, weekBuys: kept} : rest;
+}
+
+export function weekBuysOn(buys: WeekBuy[] | undefined, today: string): WeekBuy[] {
+  const from = new Date(Date.parse(`${today}T12:00:00Z`) - (WEEK_DAYS - 1) * DAY_MS).toISOString().slice(0, 10);
+  // Up to the day after today: a buy the server dated while its clock was already past midnight (a server in a zone
+  // ahead of this browser's) is this week's buy too. It was dropped as "not yet", and offered again.
+  const until = new Date(Date.parse(`${today}T12:00:00Z`) + DAY_MS).toISOString().slice(0, 10);
+  return (buys ?? []).filter(b => b.day >= from && b.day <= until);
+}
+
+/**
+ * A portfolio whose record a broker keeps: the owner's practice account at Alpaca, copied in by the server
+ * (tools/broker/broker-portfolio.js). `syncedAt` is when that copy was made. On such a portfolio the cash, the
+ * holdings and the week's buys are the broker's, and the page changes none of them.
+ */
+export type BrokerKept = {
+  name: 'alpaca-paper', syncedAt: string
+  /**
+   * Dollars set aside for buys that wait at the broker. The portfolio's cash is without them (the plan sizes from money
+   * not promised), so what the account is worth is its stocks, its cash and this. None when no buy waits.
+   */
+  setAside?: number
+};
+
 export type Portfolio = {
   v: 1
+  /** Set on the one portfolio a broker keeps; none on a portfolio the owner records by hand. */
+  broker?: BrokerKept
   /** Cash held beside the positions, in dollars. The portfolio value is the positions at today's prices plus this. */
   cash?: number
   /** The most the user accepts to lose on one position in a bad case, as % of the portfolio. Theirs to choose. */
@@ -29,6 +89,15 @@ export type Portfolio = {
    * the levels that passed the take-profit test (pre-registered #9). Theirs to choose; none until they pick one.
    */
   takeProfitPercent?: number
+  /** The Buy plan's loss budget for one purchase, as % of the portfolio: above 0 and at most 50. None until changed. */
+  planBudgetPercent?: number
+  /** The ids of the owner's other portfolios whose holdings the Buy plan counts as owned too. None until ticked. */
+  countWith?: string[]
+  /**
+   * The purchases recorded from "This week's buy" in the past days, so that the box neither proposes them again nor
+   * spends their part of the loss budget twice (a review, 2026-11-29). None until one is recorded.
+   */
+  weekBuys?: WeekBuy[]
   /** Only in files written before portfolios had names; the save time now belongs to the whole book. */
   savedAt?: string
   positions: Record<string, Position>
@@ -161,7 +230,10 @@ export function viewOf(position: Position, o: {
     view.daysHeld = Math.max(0, Math.round((Date.parse(o.today) - Date.parse(position.day)) / 86_400_000));
     view.week = Math.floor(view.daysHeld / 7) + 1;
     view.beyondTested = view.daysHeld >= TESTED_DAYS;
-    if (isPositive(o.indexThen) && isPositive(o.indexNow)) {
+    // Not on the day of the purchase: the market's prices are a day's closes, so "since you bought" starts at that
+    // day's close. Until then the last close is yesterday's, and the figure would be the market's whole day beside a
+    // stock bought minutes ago.
+    if (view.daysHeld > 0 && isPositive(o.indexThen) && isPositive(o.indexNow)) {
       view.indexPercent = (o.indexNow / o.indexThen - 1) * 100;
     }
   }
@@ -220,8 +292,30 @@ export function parsePortfolio(text: string): Portfolio | undefined {
     }
     portfolio.takeProfitPercent = raw.takeProfitPercent;
   }
+  // The Buy plan's settings came later: an odd value is dropped rather than refusing the owner's whole book.
+  if (isPositive(raw.planBudgetPercent) && raw.planBudgetPercent <= 50) {
+    portfolio.planBudgetPercent = raw.planBudgetPercent;
+  }
+  if (Array.isArray(raw.countWith)) {
+    const ids: string[] = raw.countWith.filter((id: unknown): id is string => typeof id === 'string' && id.trim() !== '');
+    if (ids.length) {
+      portfolio.countWith = [...new Set(ids)];
+    }
+  }
+  // "Whole shares only" was kept here until the owner found it not needed (2026-11-29): a file with it is read without it.
+  if (Array.isArray(raw.weekBuys)) {
+    const buys: WeekBuy[] = raw.weekBuys.filter(isWeekBuy).map((b: WeekBuy) => ({symbol: b.symbol, dollars: b.dollars, day: b.day}));
+    if (buys.length) {
+      portfolio.weekBuys = buys;
+    }
+  }
   if (typeof raw.savedAt === 'string' && !isNaN(Date.parse(raw.savedAt))) {
     portfolio.savedAt = raw.savedAt;
+  }
+  // Kept only as the server writes it: any other value is dropped, and the portfolio is then one recorded by hand.
+  if (isObject(raw.broker) && raw.broker.name === 'alpaca-paper' && typeof raw.broker.syncedAt === 'string' && !isNaN(Date.parse(raw.broker.syncedAt))) {
+    const aside = raw.broker.setAside;
+    portfolio.broker = {name: 'alpaca-paper', syncedAt: raw.broker.syncedAt, ...(typeof aside === 'number' && isFinite(aside) && aside > 0 ? {setAside: aside} : {})};
   }
   for (const key of Object.keys(raw.positions)) {
     const position = raw.positions[key];
@@ -252,4 +346,11 @@ const DAY_MS = 86_400_000;
 /** A number without the dust that adding fractions leaves (0.1 + 0.2), kept to as many decimals as are shown. */
 function tidy(value: number, decimals: number): number {
   return Number(value.toFixed(decimals));
+}
+
+/** A purchase of this week as a file may hold it: an odd one is dropped, never the file. */
+function isWeekBuy(it: unknown): it is WeekBuy {
+  const b = it as Partial<WeekBuy> | null;
+  return !!b && typeof b === 'object' && typeof b.symbol === 'string' && b.symbol.trim() !== '' && isPositive(b.dollars)
+    && typeof b.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.day) && !isNaN(Date.parse(b.day));
 }

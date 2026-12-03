@@ -4,8 +4,9 @@
  * serves them).
  *
  *  - "stands" (one button by the portfolio): each stock the page could add, judged against what this portfolio
- *    holds (ADD / WAIT / SKIP with a few words and a sentence), and the portfolio as it stands (what it leans on,
- *    what it lacks).
+ *    holds (ADD / WAIT / SKIP with a few words and a sentence), each stock it holds (FINE / WATCH / RETHINK, the same
+ *    way: the owner asked on 2026-11-29 for the portfolio section to be "AI native"), and the portfolio as it stands
+ *    (what it leans on, what it lacks).
  *  - "mix" (one button in "Your mix"): the stocks the reader ticked to add together, and which of them it would add
  *    first.
  *
@@ -22,9 +23,26 @@
  * plan line and no amount, and it is told never to give one.
  */
 const {FACT_FIELDS, SYMBOL, factsFrom} = require('./claude-view');
-const {oneLine, plainName, returnedSources, sentenceOf} = require('./why-it-dropped');
+const {oneLine, plainName, isDay, returnedSources, sentenceOf} = require('./why-it-dropped');
 
 const WORDS = ['ADD', 'WAIT', 'SKIP'];
+/** The AI's word on a stock already held: never one of the tested plan's words (KEEP), never an amount. */
+const HELD_WORDS = ['FINE', 'WATCH', 'RETHINK'];
+/**
+ * What the page's tested plan says of a stock held, as the page may send it: fixed words only. The AI is told it so
+ * that its word can speak to the step (the owner, 2026-11-29: "for things that are over the limit but not the right
+ * time to sell, we should probably not recomend the sell").
+ */
+const PLAN_STEPS = ['SELL SOME', 'YOUR CALL', 'KEEP', 'NO OPINION'];
+/**
+ * What the AI may say of a step that asks for something: of SELL SOME, to sell now or to wait until a day it names;
+ * of YOUR CALL, to keep or to sell. Never an amount: how much a sale is stays the plan's tested rule.
+ */
+const ACTS = {'SELL SOME': ['SELL NOW', 'WAIT'], 'YOUR CALL': ['KEEP', 'SELL']};
+const ALL_ACTS = ['SELL NOW', 'WAIT', 'KEEP', 'SELL'];
+/** A wait has an end: the day to look again is at most this many days away. */
+const MAX_WAIT_DAYS = 91;
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 /** The sector names data providers use (the page shows them under "Sector (you own)"). Anything else is left out. */
 const SECTORS = [
   'Basic Materials', 'Materials', 'Communication Services', 'Telecommunication Services', 'Telecommunications Services',
@@ -56,6 +74,8 @@ const SAFE = [
   'A figure marked (T) comes from the page\'s tests on past prices; the others could not be tested, so weigh them as context.',
   'Never give an amount, a size, a share of the portfolio to put in, a price target or a forecast: the page sizes every purchase ' +
   'by its own tested rule.',
+  // The owner (2026-11-29) found "the typical one" made no sense; told of one, an AI wrote "typical +4.3%".
+  'Of the tested 6-month cases of a stock, name only the bad and the good case: the page shows nothing between them.',
 ];
 const SOURCES_RULE = '- sources: up to 3 pages you relied on, each with the title and the url exactly as the search returned them. ' +
   'Never invent a url. Leave it empty when you relied on the figures alone.';
@@ -84,11 +104,22 @@ const standsRecipe = {
     '8 plain words. why: one sentence of at most 25 words.',
     '- rows: one for each stock to add, with its symbol exactly as given. word: "ADD" when you would add some of it to this ' +
     'portfolio now, "WAIT" when you would wait for something you name, "SKIP" when it overlaps what is held or you would stay ' +
-    'away. short: the main reason in at most 6 plain words a beginner knows. why: one sentence of at most 25 words.',
+    'away. short: the main reason in at most 6 plain words a beginner knows. why: one sentence of at most 25 words. Empty when ' +
+    'there is no stock to add.',
+    '- held: one for each stock the portfolio holds, with its symbol exactly as given. word: "FINE" when it does its part in this ' +
+    'portfolio as it is, "WATCH" when something you name needs watching (results soon, news, a large share, a close tie to ' +
+    'another holding), "RETHINK" when you would reconsider holding it (it repeats another holding, the business has turned, it ' +
+    'is too much of the portfolio for its risk). short: the main reason in at most 6 plain words a beginner knows. why: one ' +
+    'sentence of at most 25 words.',
+    '- held, for a stock whose line says the page\'s plan says SELL SOME: also give act. "SELL NOW" when you would make that sale ' +
+    'now; "WAIT" when the moment is poor for it (its fall looks like a passing one and the business is sound, or its results are ' +
+    'days away) and you would wait with the sale. With "WAIT" give until: the day you would look again, as YYYY-MM-DD, at most ' +
+    '13 weeks from today, and say in why what you wait for. For a stock whose line says the page\'s plan says YOUR CALL: give ' +
+    'act "KEEP" or "SELL". For every other stock leave act and until out. How much a sale is stays the page\'s rule: never an amount.',
     SOURCES_RULE,
   ].join('\n'),
   schema: {
-    type: 'object', additionalProperties: false, required: ['stands', 'rows', 'sources'],
+    type: 'object', additionalProperties: false, required: ['stands', 'rows', 'held', 'sources'],
     properties: {
       stands: {
         type: 'object', additionalProperties: false, required: ['leans', 'lacks', 'why'],
@@ -99,6 +130,16 @@ const standsRecipe = {
         items: {
           type: 'object', additionalProperties: false, required: ['symbol', 'word', 'short', 'why'],
           properties: {symbol: {type: 'string'}, word: {type: 'string', enum: WORDS}, short: {type: 'string'}, why: {type: 'string'}},
+        },
+      },
+      held: {
+        type: 'array', maxItems: MAX_HOLDINGS,
+        items: {
+          type: 'object', additionalProperties: false, required: ['symbol', 'word', 'short', 'why'],
+          properties: {
+            symbol: {type: 'string'}, word: {type: 'string', enum: HELD_WORDS}, short: {type: 'string'}, why: {type: 'string'},
+            act: {type: 'string', enum: ALL_ACTS}, until: {type: 'string'},
+          },
         },
       },
       sources: sourcesSchema,
@@ -197,6 +238,17 @@ function portfolioFrom(body) {
       }
       holding.gain = tenth(item.gain);
     }
+    // What the page's plan says of it: a fixed word, with the share the plan would keep of a stock it says to sell
+    // down, and the weeks held. Anything else is left out of the stock, as an odd sector is.
+    if (typeof item.plan === 'string' && PLAN_STEPS.includes(item.plan)) {
+      holding.plan = item.plan;
+      if (item.plan === 'SELL SOME' && isNumber(item.keepShare, 0, 100)) {
+        holding.keepShare = tenth(item.keepShare);
+      }
+    }
+    if (Number.isInteger(item.weeks) && isNumber(item.weeks, 0, 5000)) {
+      holding.weeks = item.weeks;
+    }
     holdings.push(holding);
   }
   if (!isNumber(body.cashShare, 0, 100)) {
@@ -238,13 +290,16 @@ function stocksFrom(items, request, least, most) {
   return {ok: true, stocks};
 }
 
-/** A request about a portfolio as it stands and the stocks it could add (1 to 20), checked. */
+/**
+ * A request about a portfolio as it stands and the stocks it could add (up to 20), checked. A portfolio that holds
+ * stocks can be read with nothing to add; an empty one only about what to add.
+ */
 function standsRequestFrom(body) {
   const base = portfolioFrom(body);
   if (!base.ok) {
     return base;
   }
-  const candidates = stocksFrom(body.candidates, base.request, 1, MAX_CANDIDATES);
+  const candidates = stocksFrom(body.candidates, base.request, base.request.holdings.length ? 0 : 1, MAX_CANDIDATES);
   return candidates.ok ? {ok: true, request: {...base.request, candidates: candidates.stocks}} : candidates;
 }
 
@@ -276,9 +331,10 @@ const FIGURES = [
     : f.swingGroup ? `swings ${f.swingGroup} among marked stocks${T}` : undefined,
   f => f.salesGrowth !== undefined ? `sales ${signed(f.salesGrowth)}` : undefined,
   f => f.profitGrowth !== undefined ? `profit expected ${signed(f.profitGrowth)}` : undefined,
-  f => [f.badCase, f.typicalCase, f.goodCase].some(it => it !== undefined)
-    ? `6-month cases bad ${f.badCase !== undefined ? signed(f.badCase) : '?'}, typical ${f.typicalCase !== undefined ? signed(f.typicalCase) : '?'}, ` +
-      `good ${f.goodCase !== undefined ? signed(f.goodCase) : '?'}${T}`
+  // The bad and the good case only: the page shows no typical one (the owner, 2026-11-29), and an AI told of one wrote
+  // about it. A typical case the page still sends is read and passed over.
+  f => f.badCase !== undefined || f.goodCase !== undefined
+    ? `6-month cases bad ${f.badCase !== undefined ? signed(f.badCase) : '?'}, good ${f.goodCase !== undefined ? signed(f.goodCase) : '?'}${T}`
     : undefined,
   f => f.beyondTests === 'yes' ? 'beyond what the tests saw' : undefined,
   f => f.resultsInDays !== undefined ? `results ${f.resultsInDays === 0 ? 'due today' : `in ${days(f.resultsInDays)}`}`
@@ -313,8 +369,8 @@ const LEAST_FIGURES = 4;
 
 const LEGEND = 'How to read the figures: mark = the page\'s tested mark (DIP BUY: dropped 15% or more from its high of the past year ' +
   'while the business grows); drop = below its highest price of the past year; swings = price swings a year, with how they compare ' +
-  'among marked stocks; sales = latest quarter against a year earlier; 6-month cases = what marked stocks with such swings did in ' +
-  'tests; group = stocks with the same letter moved closely together over the past year; (T) = from the page\'s tests.';
+  'among marked stocks; sales = latest quarter against a year earlier; 6-month cases = in tests, 1 in 10 marked stocks with ' +
+  'such swings did as badly as the bad case or worse, and 1 in 10 as well as the good case or better; group = stocks with the same letter moved closely together over the past year; (T) = from the page\'s tests.';
 
 function marketLine(stocks) {
   const with_ = stocks.map(it => it.facts).find(f => f.vix !== undefined || f.fearHigh !== undefined || f.marketBelowHigh !== undefined);
@@ -336,9 +392,29 @@ function marketLine(stocks) {
 const figuresOf = (facts, upTo) => FIGURES.slice(0, upTo).map(say => say(facts)).filter(Boolean);
 const named = (stock, withName) => withName ? `${stock.name} (${stock.symbol})` : stock.symbol;
 
+/** What the page's plan says of a holding, in the words the AI is asked to answer to. */
+function planSaid(stock) {
+  switch (stock.plan) {
+    case 'SELL SOME':
+      return 'the page\'s plan says SELL SOME: its tested bad case would cost more than the owner accepts to lose on one stock' +
+        (stock.keepShare !== undefined ? `; the plan would keep ${pct(stock.keepShare)} of the portfolio in it` : '') + T;
+    case 'YOUR CALL':
+      return 'the page\'s plan says YOUR CALL: held past the 6 months the tests followed, to keep or to sell is the owner\'s decision';
+    case 'KEEP':
+      return `the page's plan says KEEP${T}`;
+    case 'NO OPINION':
+      return 'the page\'s plan has no opinion on it';
+    default:
+      return undefined;
+  }
+}
+
 function holdingLine(stock, upTo, withName) {
+  const plan = planSaid(stock);
   const parts = [
     `${pct(stock.share)} of the portfolio${stock.gain !== undefined ? `, ${signed(stock.gain)} since bought` : ''}`,
+    ...(stock.weeks !== undefined ? [`held ${stock.weeks} week${stock.weeks === 1 ? '' : 's'}`] : []),
+    ...(plan ? [plan] : []),
     ...(stock.sector ? [stock.sector] : []),
     ...(stock.group ? [`group ${stock.group}`] : []),
     ...figuresOf(stock.facts, upTo),
@@ -357,7 +433,7 @@ function candidateLine(stock, held, upTo, withName) {
 }
 
 /** The question, made as long as it may be: fewer figures for every stock alike, then the names left out, until it fits. */
-function fitted(request, others, othersTitle, ask, headline) {
+function fitted(request, others, othersTitle, ask, headline, today) {
   const held = request.holdings.map(it => it.symbol);
   const portfolioLines = [
     `Cash: ${pct(request.cashShare)} of the portfolio.`,
@@ -366,6 +442,7 @@ function fitted(request, others, othersTitle, ask, headline) {
   ];
   const market = marketLine([...request.holdings, ...others]);
   const build = (upTo, holdingNames, otherNames) => [
+    ...(today ? [`Today is ${today}.`] : []),
     LEGEND,
     ...(market ? [market] : []),
     ...(headline ? [`Tested, for every stock marked DIP BUY: ${headline}`] : []),
@@ -393,11 +470,12 @@ function fitted(request, others, othersTitle, ask, headline) {
   return question;
 }
 
-/** The question about a portfolio as it stands and each stock it could add. */
-function standsPrompt(request, headline) {
-  return fitted(request, request.candidates, 'Stocks the page could add (each marked DIP BUY by its tested rule):',
-    'Search the recent news where it could change your judgment, then judge each stock to add against this portfolio, and the ' +
-    'portfolio as it stands.', headline);
+/** The question about a portfolio as it stands, each stock it holds and each stock it could add. */
+function standsPrompt(request, headline, today) {
+  return fitted(request, request.candidates, request.candidates.length
+      ? 'Stocks the page could add (each marked DIP BUY by its tested rule):' : 'Stocks the page could add: none today.',
+    'Search the recent news where it could change your judgment, then judge each stock to add against this portfolio, each stock ' +
+    'it holds, and the portfolio as it stands.', headline, DAY.test(today ?? '') ? today : undefined);
 }
 
 /** The question about the stocks the reader ticked to add together. */
@@ -428,9 +506,63 @@ function sentence(text) {
 }
 
 /**
- * The reading the page shows, from Claude's answer and the pages its searches returned: the portfolio as it stands
- * and a row for each stock that was asked about (once, the first answer for it). `no-answer` when what the
- * portfolio leans on is missing or not one row is usable.
+ * The rows of an answer for the symbols asked about, the first usable one for each, with a word of `allowed`. `also`
+ * is handed each row kept with the answer it was made from: what else that answer says goes with the same row.
+ */
+function rowsFrom(items, symbols, allowed, also) {
+  const rows = {};
+  for (const row of Array.isArray(items) ? items : []) {
+    if (!isObject(row) || !symbols.includes(row.symbol) || Object.hasOwn(rows, row.symbol) || !allowed.includes(row.word)) {
+      continue;
+    }
+    const short = words(row.short, MAX_SHORT_WORDS), why = sentence(row.why);
+    if (short && why) {
+      rows[row.symbol] = {word: row.word, short, why};
+      also?.(rows[row.symbol], row);
+    }
+  }
+  return rows;
+}
+
+/** The local day `days` after `now`, as YYYY-MM-DD. */
+function dayAfter(now, days) {
+  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
+  const two = value => String(value).padStart(2, '0');
+  return `${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())}`;
+}
+
+/**
+ * What the AI said of a step of the plan, put into the word it gave on that stock, from the same answer as the word:
+ * only for a stock the page said has such a step, and only an answer to that step ("SELL NOW" or "WAIT" of SELL
+ * SOME, "KEEP" or "SELL" of YOUR CALL). A wait without a day to look again, or with one that is not a day of the
+ * calendar, not after today or more than 13 weeks away, is left out: a wait has an end. Anything else is left out
+ * too; the word on the stock stays.
+ */
+function actInto(kept, row, plan, now) {
+  if (!plan || !(ACTS[plan] ?? []).includes(row.act)) {
+    return;
+  }
+  if (row.act === 'WAIT') {
+    if (!isDay(row.until) || row.until < dayAfter(now, 1) || row.until > dayAfter(now, MAX_WAIT_DAYS)) {
+      return;
+    }
+    kept.until = row.until;
+  }
+  kept.act = row.act;
+}
+
+/**
+ * The steps of the plan the AI was asked to speak to, by symbol: the page holds them against the plan's steps of
+ * the day it shows the reading, and asks again once they differ (a stock went over the limit since).
+ */
+function stepsAsked(holdings) {
+  return Object.fromEntries(holdings.filter(it => Object.hasOwn(ACTS, it.plan)).map(it => [it.symbol, it.plan]));
+}
+
+/**
+ * The reading the page shows, from Claude's answer and the pages its searches returned: the portfolio as it stands,
+ * a row for each stock to add that was asked about and a word on each stock held (once, the first answer for each).
+ * `no-answer` when what the portfolio leans on is missing, or not one row and not one word on a holding is usable.
  */
 function standsFrom(output, links, request, now) {
   if (!isObject(output) || !isObject(output.stands)) {
@@ -440,24 +572,17 @@ function standsFrom(output, links, request, now) {
   if (!stands.leans || !stands.lacks || !stands.why) {
     return {ok: false, reason: 'no-answer'};
   }
-  const asked = request.candidates.map(it => it.symbol);
-  const rows = {};
-  for (const row of Array.isArray(output.rows) ? output.rows : []) {
-    if (!isObject(row) || !asked.includes(row.symbol) || Object.hasOwn(rows, row.symbol) || !WORDS.includes(row.word)) {
-      continue;
-    }
-    const short = words(row.short, MAX_SHORT_WORDS), why = sentence(row.why);
-    if (short && why) {
-      rows[row.symbol] = {word: row.word, short, why};
-    }
-  }
-  if (!Object.keys(rows).length) {
+  const asked = request.candidates.map(it => it.symbol), holdings = request.holdings.map(it => it.symbol);
+  const rows = rowsFrom(output.rows, asked, WORDS);
+  const plans = new Map(request.holdings.map(it => [it.symbol, it.plan]));
+  const held = rowsFrom(output.held, holdings, HELD_WORDS, (kept, row) => actInto(kept, row, plans.get(row.symbol), now));
+  if (!Object.keys(rows).length && !Object.keys(held).length) {
     return {ok: false, reason: 'no-answer'};
   }
   return {
     ok: true,
     reading: {
-      asked: now.toISOString(), holdings: request.holdings.map(it => it.symbol), candidates: asked, stands, rows,
+      asked: now.toISOString(), holdings, candidates: asked, stands, rows, held, steps: stepsAsked(request.holdings),
       sources: returnedSources(output.sources, links),
     },
   };
@@ -483,6 +608,7 @@ function mixFrom(output, links, request, now) {
 }
 
 module.exports = {
-  standsRecipe, mixRecipe, WORDS, SECTORS, MAX_QUESTION, MAX_HOLDINGS, MAX_CANDIDATES, MIN_TICKED, MAX_TICKED,
+  standsRecipe, mixRecipe, WORDS, HELD_WORDS, PLAN_STEPS, ACTS, MAX_WAIT_DAYS, SECTORS, MAX_QUESTION, MAX_HOLDINGS, MAX_CANDIDATES,
+  MIN_TICKED, MAX_TICKED,
   standsRequestFrom, mixRequestFrom, standsPrompt, mixPrompt, standsFrom, mixFrom,
 };

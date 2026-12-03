@@ -7,6 +7,46 @@ import {emptyPortfolio, parsePortfolio, Portfolio} from "./positions";
  */
 export type NamedPortfolio = Portfolio & { id: string, name: string };
 
+/** The id of the one portfolio a broker keeps: the owner's practice account at Alpaca. */
+export const BROKER_ACCOUNT = 'alpaca-paper';
+/** The settings of a portfolio that are the owner's to change, on the broker's portfolio too. */
+const OWNERS = ['lossBudgetPercent', 'reservePercent', 'takeProfitPercent', 'planBudgetPercent'] as const;
+
+/** Whether a broker keeps this portfolio's record: its cash and holdings are then read-only on the page. */
+export function isKeptByBroker(portfolio: Portfolio | undefined): boolean {
+  return !!portfolio?.broker;
+}
+
+/**
+ * The book with the broker's copy of its portfolio in it, by the server's own rules (`guardBook` in
+ * tools/broker/broker-portfolio.js): the copy replaces that portfolio, keeping the settings the owner made on it; it
+ * is added at the end when the book lacks it; and no other portfolio counts it. The server already holds the result,
+ * so the page does not save it there. The book given is not changed.
+ */
+export function withBrokerCopy(book: PortfolioBook, copy: NamedPortfolio): PortfolioBook {
+  const kept = (sent: NamedPortfolio): NamedPortfolio => {
+    const {countWith, ...guarded} = copy;
+    const updated: NamedPortfolio = {...guarded};
+    OWNERS.forEach(key => {
+      if (sent[key] !== undefined) {
+        updated[key] = sent[key];
+      }
+    });
+    return updated;
+  };
+  const others = (it: NamedPortfolio): NamedPortfolio => {
+    if (!it.countWith?.includes(copy.id)) {
+      return it;
+    }
+    const {countWith, ...rest} = it;
+    const still = countWith.filter(id => id !== copy.id);
+    return still.length ? {...rest, countWith: still} : rest;
+  };
+  const has = book.portfolios.some(it => it.id === copy.id);
+  const portfolios = book.portfolios.map(it => it.id === copy.id ? kept(it) : others(it));
+  return {...book, portfolios: has ? portfolios : [...portfolios, kept(copy)]};
+}
+
 export type PortfolioBook = {
   v: 2
   /** When this copy was last saved (ISO time): decides between the browser copy and the one in the database. */
@@ -36,6 +76,11 @@ export function activeOf(book: PortfolioBook): NamedPortfolio {
 export function withActive(book: PortfolioBook, portfolio: Portfolio): PortfolioBook {
   const current = activeOf(book);
   const updated: NamedPortfolio = {v: 1, id: current.id, name: current.name, positions: portfolio.positions};
+  // A portfolio the broker keeps stays one: the field is the server's, not something a change of the page takes away.
+  const broker = portfolio.broker ?? current.broker;
+  if (broker) {
+    updated.broker = broker;
+  }
   if (portfolio.cash !== undefined) {
     updated.cash = portfolio.cash;
   }
@@ -48,7 +93,39 @@ export function withActive(book: PortfolioBook, portfolio: Portfolio): Portfolio
   if (portfolio.reservePercent !== undefined) {
     updated.reservePercent = portfolio.reservePercent;
   }
+  if (portfolio.planBudgetPercent !== undefined) {
+    updated.planBudgetPercent = portfolio.planBudgetPercent;
+  }
+  if (portfolio.countWith?.length) {
+    updated.countWith = portfolio.countWith;
+  }
+  if (portfolio.weekBuys?.length) {
+    updated.weekBuys = portfolio.weekBuys;
+  }
   return {...book, portfolios: book.portfolios.map(it => it.id === current.id ? updated : it)};
+}
+
+/**
+ * The buy move's setting of one portfolio, shown or not: the loss budget for this purchase. A portfolio the book does not
+ * have changes nothing.
+ */
+export function withSettings(book: PortfolioBook, id: string, settings: { planBudgetPercent?: number }): PortfolioBook {
+  if (!book.portfolios.some(it => it.id === id)) {
+    return book;
+  }
+  return {
+    ...book,
+    portfolios: book.portfolios.map(it => {
+      if (it.id !== id) {
+        return it;
+      }
+      const updated: NamedPortfolio = {...it};
+      if (settings.planBudgetPercent !== undefined) {
+        updated.planBudgetPercent = settings.planBudgetPercent;
+      }
+      return updated;
+    }),
+  };
 }
 
 export function selectPortfolio(book: PortfolioBook, id: string): PortfolioBook {
@@ -127,8 +204,9 @@ export function parseBook(text: string): PortfolioBook | undefined {
     if (!content || typeof entry.id !== 'string' || !entry.id.trim() || idTaken || typeof entry.name !== 'string' || !entry.name.trim()) {
       return undefined;
     }
-    const {savedAt, ...rest} = content;
-    portfolios.push({...rest, id: entry.id, name: entry.name.trim()});
+    // Only the portfolio with the broker's own id can be the broker's: a file cannot make another one read-only.
+    const {savedAt, broker, ...rest} = content;
+    portfolios.push({...rest, ...(broker && entry.id === BROKER_ACCOUNT ? {broker} : {}), id: entry.id, name: entry.name.trim()});
   }
   const book: PortfolioBook = {
     v: 2,
@@ -188,7 +266,8 @@ export function saveBook(book: PortfolioBook, storage: BookStorage = localStorag
 function isEmpty(book: PortfolioBook): boolean {
   return book.portfolios.every(it =>
     Object.keys(it.positions).length === 0 && it.cash === undefined && it.lossBudgetPercent === undefined
-    && it.reservePercent === undefined && it.takeProfitPercent === undefined);
+    && it.reservePercent === undefined && it.takeProfitPercent === undefined
+    && it.planBudgetPercent === undefined && !it.countWith?.length);
 }
 
 /** When the copy was saved, as a number; 0 for a copy without a save time. */
